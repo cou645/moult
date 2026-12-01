@@ -1,0 +1,13 @@
+# Arch Linux from its official image, built on this Debian host (no pacman needed here).
+[image]
+name = "arch-mini"
+distro = "arch"
+output = "aufs"
+compress = "zstd"
+
+[layer.core]
+seed = "oci:archlinux:base"
+
+[layer.tools]
+parent = "core"
+packages = ["htop", "rsync", "python"]

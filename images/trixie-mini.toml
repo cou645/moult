@@ -1,0 +1,25 @@
+# A small Debian trixie image used to test and time moult itself.
+# core → (net ∥ tools): the two children build in parallel on the same core.
+
+[image]
+name = "trixie-mini"
+distro = "debian"
+suite = "trixie"
+mirror = "http://deb.debian.org/debian"
+components = ["main", "contrib", "non-free", "non-free-firmware"]
+output = "aufs"
+compress = "zstd"
+
+[layer.core]
+seed = "debootstrap:minbase"
+packages = ["systemd-sysv", "udev", "dbus", "kmod", "iproute2", "ca-certificates", "locales",
+            "less", "nano", "procps", "python3-minimal"]
+split = true
+
+[layer.net]
+parent = "core"
+packages = ["network-manager", "iw", "wpasupplicant", "openssh-client", "curl"]
+
+[layer.tools]
+parent = "core"
+packages = ["rsync", "htop", "file", "xz-utils", "squashfs-tools"]

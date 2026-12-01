@@ -1,0 +1,412 @@
+<html>
+<head><meta charset="utf-8"><title>moult — user manual</title>
+<style>
+body { font-family: "Noto Sans", sans-serif; font-size: 10.5pt; }
+h1 { font-size: 22pt; color: #2b7a3d; }
+h2 { font-size: 14pt; color: #2b7a3d; margin-top: 18px; }
+h3 { font-size: 11.5pt; margin-top: 12px; }
+td, th { padding: 4px; vertical-align: top; }
+th { background-color: #e4efe6; text-align: left; }
+code, pre { font-family: "Noto Sans Mono", monospace; background-color: #f2f2f2; }
+pre { padding: 6px; font-size: 9pt; }
+.note { background-color: #fff7dd; padding: 6px; }
+.small { font-size: 9pt; color: #555555; }
+</style></head>
+<body>
+
+<p><img src="LOGO" height="64"></p>
+<h1>moult</h1>
+<p><b>Build an operating system as a stack of layers.</b> User manual, version 0.3, December 2026.<br>
+<span class="small">CHAMELEON-AI-AGENT LTD · Copyright © 2026 Marcos M Contant<br>
+Free software under the GNU General Public License, version 3 or later (see the <code>LICENSE</code> file).<br>
+If moult is useful to you, you can support its development at <a href="https://buymeacoffee.com/stemsee">buymeacoffee.com/stemsee</a>.</span></p>
+
+<h2>1. What moult does</h2>
+<p>moult builds the files of a Linux system (the "root file system") from a short recipe
+you write. The recipe names a starting point, called the <b>seed</b> (a minimal Debian,
+Ubuntu, Arch or Fedora), and then a list of <b>layers</b>. Each layer adds something on
+top of the one below it: some packages, some files of your own, some commands to run.</p>
+<p>moult builds each layer in a sealed sandbox and keeps only the files that layer
+changed. Each finished layer is one compressed <code>.sfs</code> file (squashfs). You can
+boot the layers stacked on top of each other, or merge them into one file.</p>
+<p>Three things make it quick and predictable:</p>
+<ul>
+<li><b>Nothing is built twice.</b> Every layer gets a fingerprint (a hash) of everything
+that went into it. If you build again and nothing changed, moult reuses the layer.
+Change one layer and only that layer and the layers above it are rebuilt.</li>
+<li><b>Independent layers build at the same time.</b> Two layers on the same parent are
+built side by side.</li>
+<li><b>Nothing sneaks in.</b> Package downloads and caches are shared between builds but
+are never stored inside a layer. Your build machine's own files never enter the image.</li>
+</ul>
+
+<h3>Why it is called moult</h3>
+<p>Puppy Linux was built with <i>woof</i>, and the puppy grew into <i>Fatdog</i>. moult is
+what the dog does next: dogs moult their coat, and chameleons shed their skin, a piece at
+a time, with the new one already there underneath. That is how moult builds a system:
+one layer at a time, each replaceable on its own, instead of rebuilding everything.</p>
+<p>moult replaces woof and remastering for the Chameleon trixie system. Its images boot
+with moult's own initrd, whose boot script started as Fatdog64's and was modified
+(section 9).</p>
+
+<h2>2. What you need</h2>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="28%">Needed</th><th>Why</th></tr>
+<tr><td>A Linux PC, x86-64, run as <b>root</b></td><td>Layers must keep the right file owners (root, daemons). moult refuses to build as a normal user.</td></tr>
+<tr><td>Python 3.11 or newer</td><td>moult is one Python file using only the standard library.</td></tr>
+<tr><td>bubblewrap 0.11 or newer (<code>bwrap</code>)</td><td>The sandbox. Version 0.11 added the overlay support moult relies on. Check with <code>bwrap --version</code>.</td></tr>
+<tr><td>squashfs-tools (<code>mksquashfs</code>)</td><td>Packs each layer into an <code>.sfs</code> file.</td></tr>
+<tr><td>tar, zstd, util-linux (<code>unshare</code>)</td><td>Unpacking official distro images; private mounts.</td></tr>
+<tr><td>debootstrap</td><td>Only for Debian images that start from <code>debootstrap:</code>.</td></tr>
+<tr><td>Free disk space</td><td>A small image needs about 2 GB; a full desktop 15–25 GB (unpacked layers, packed layers and the download cache).</td></tr>
+<tr><td>Internet access</td><td>To download packages and distro images.</td></tr>
+</table>
+<p>A kernel that supports overlayfs is also needed (every normal distro kernel does).</p>
+
+<h2>3. Installing</h2>
+<pre>tar xzf moult-0.3.tar.gz
+cd moult-0.3
+./moult.py -h</pre>
+<p>That's all: there is nothing to compile. You can keep the folder anywhere. To call it
+from anywhere, link it into your PATH:</p>
+<pre>ln -s "$PWD/moult.py" /usr/local/bin/moult</pre>
+
+<h3>Where moult keeps its work: the store</h3>
+<p>Everything moult builds and downloads goes into one folder, the <b>store</b>. By
+default that is <code>/var/cache/moult</code>. To put it on a bigger drive, set
+<code>MOULT_STORE</code> before every command, for example in your shell profile:</p>
+<pre>export MOULT_STORE=/mnt/bigdrive/moult</pre>
+<p class="note">The store must be on a Linux file system (ext4, xfs, btrfs). FAT, exFAT and
+NTFS drives cannot hold file owners and permissions, and builds will fail there.</p>
+
+<h2>4. Your first image, step by step</h2>
+<p>The package comes with four small example images in the <code>images</code> folder:
+<code>trixie-mini</code> (Debian 13), <code>ubuntu-mini</code> (Ubuntu 24.04),
+<code>arch-mini</code> and <code>fedora-mini</code>. Here is the Debian one:</p>
+<pre>[image]
+name = "trixie-mini"
+distro = "debian"
+suite = "trixie"
+mirror = "http://deb.debian.org/debian"
+components = ["main", "contrib", "non-free", "non-free-firmware"]
+output = "aufs"
+compress = "zstd"
+
+[layer.core]
+seed = "debootstrap:minbase"
+packages = ["systemd-sysv", "udev", "dbus", "kmod", "iproute2", "ca-certificates",
+            "locales", "less", "nano", "procps", "python3-minimal"]
+split = true
+
+[layer.net]
+parent = "core"
+packages = ["network-manager", "iw", "wpasupplicant", "openssh-client", "curl"]
+
+[layer.tools]
+parent = "core"
+packages = ["rsync", "htop", "file", "xz-utils", "squashfs-tools"]</pre>
+<p>It has three layers. <code>core</code> starts from a minimal Debian and adds a few basics.
+<code>net</code> and <code>tools</code> both sit on <code>core</code>, so they build at the same time.</p>
+
+<h3>Step 1 — look at the plan</h3>
+<pre>./moult.py plan images/trixie-mini.toml</pre>
+<p>This builds nothing. It lists each layer with its fingerprint, whether it is already
+built ("cached") or "to build", and which layers will build together ("parallel waves").
+You can name an image by its file or by its name alone: <code>./moult.py plan trixie-mini</code>
+looks in the <code>images</code> folder.</p>
+
+<h3>Step 2 — pin the package versions (recommended)</h3>
+<pre>./moult.py lock trixie-mini</pre>
+<p>This asks the distro which exact version of every package each layer will get, and
+writes them to <code>images/trixie-mini.lock.json</code>. From then on, builds install
+exactly those versions, so building next week gives the same result. It also lets moult
+download every package at once before building, which is faster.</p>
+<p>Run <code>lock</code> again whenever you want newer packages. To update only some layers and
+keep the others exactly as they are, name them: <code>./moult.py lock trixie-mini net</code>.</p>
+<p class="note">Distros delete old package versions from their servers after a while.
+If a build fails with "version not found", run <code>lock</code> again.</p>
+
+<h3>Step 3 — build</h3>
+<pre>./moult.py build trixie-mini</pre>
+<p>The first build downloads the seed and the packages, so it takes a few minutes. Each
+layer reports when it is done, and the end shows a table of every layer: how long it took,
+its size unpacked ("tree MB") and packed ("sfs MB"). Run the same command again and every
+layer says <i>cached</i> in a second or two.</p>
+<p>To build only some layers (and what they sit on): <code>./moult.py build trixie-mini net</code>.<br>
+To rebuild a layer even though it is cached: <code>./moult.py build trixie-mini net --force</code>.</p>
+
+<h3>Step 4 — try it</h3>
+<pre>./moult.py shell trixie-mini --layer net</pre>
+<p>Opens a shell inside the finished layers, as root. Install things, delete things: every
+change vanishes when you type <code>exit</code>. To run one command instead:
+<code>./moult.py shell trixie-mini --layer tools -c "htop --version"</code>.</p>
+
+<h3>Step 5 — get the result</h3>
+<p>Two ways, depending on how you will boot it (see section 9):</p>
+<pre>./moult.py flatten trixie-mini --top net      # one file: the whole chain core → net
+./moult.py assemble trixie-mini --top net     # the separate layer files, numbered in order</pre>
+
+<h2>5. Writing an image file</h2>
+<p>An image file is <a href="https://toml.io">TOML</a>: an <code>[image]</code> section, then one
+<code>[layer.NAME]</code> section per layer. Layer names are your choice (letters, digits,
+dashes). Keep your image files in moult's <code>images</code> folder: see the warning in section 11.</p>
+
+<h3>The [image] section</h3>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="22%">Key</th><th>Meaning</th></tr>
+<tr><td><code>name</code></td><td>The image's name; used for output file names. Default: the file name.</td></tr>
+<tr><td><code>distro</code></td><td><code>debian</code>, <code>ubuntu</code>, <code>arch</code>, <code>cachyos</code> or <code>fedora</code>. Default <code>debian</code>.</td></tr>
+<tr><td><code>suite</code></td><td>Debian/Ubuntu release: <code>trixie</code>, <code>bookworm</code>, <code>sid</code>, <code>noble</code>…</td></tr>
+<tr><td><code>mirror</code></td><td>Package server. Debian/Ubuntu: the archive URL. Arch: a URL with <code>$repo</code> and <code>$arch</code> in it.</td></tr>
+<tr><td><code>components</code></td><td>Debian/Ubuntu archive sections, e.g. <code>["main", "contrib"]</code>.</td></tr>
+<tr><td><code>repos</code>, <code>multilib</code></td><td>Arch only: repositories (default <code>["core", "extra"]</code>); <code>multilib = true</code> adds 32-bit.</td></tr>
+<tr><td><code>recommends</code></td><td>Debian/Ubuntu: <code>true</code> also installs "recommended" packages. Default off, which keeps images small.</td></tr>
+<tr><td><code>foreign_arch</code></td><td>Debian/Ubuntu: extra architectures for every layer, e.g. <code>["i386"]</code>.</td></tr>
+<tr><td><code>hostname</code></td><td>Host name written into a debootstrap seed. Default <code>chameleon</code>.</td></tr>
+<tr><td><code>output</code></td><td><code>aufs</code> (default) or <code>overlay</code>: how deletions are written into each layer file. See section 9.</td></tr>
+<tr><td><code>compress</code></td><td><code>zstd</code> (default), <code>xz</code> (smallest, slower), <code>lz4</code> (fastest to read), <code>gzip</code>.</td></tr>
+</table>
+
+<h3>A [layer.NAME] section</h3>
+<p>Every layer needs either a <code>seed</code> (it is a bottom layer) or a <code>parent</code>.
+Everything else is optional. The steps run in this order: files, packages, compiled
+programs, run commands, tests.</p>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="22%">Key</th><th>Meaning</th></tr>
+<tr><td><code>seed</code></td><td>Where a bottom layer starts. See section 6.</td></tr>
+<tr><td><code>parent</code></td><td>The layer this one sits on.</td></tr>
+<tr><td><code>packages</code></td><td>Distro packages to install, by name.</td></tr>
+<tr><td><code>files</code></td><td>Your own files, as <code>{ "where/in/image" = "where/on/your/disk" }</code>. Disk paths are relative to the image file. Copying a folder to <code>"/"</code> lays its contents over the root, which is the easy way to add a package repository and its key before <code>packages</code> runs. Editing a copied file rebuilds the layer.</td></tr>
+<tr><td><code>run</code></td><td>Shell commands run as root inside the layer, after packages: create users, enable services, install with pip. A string or a list of strings.</td></tr>
+<tr><td><code>test</code></td><td>Commands run on the finished layer. If one fails, the layer fails. Anything they write is thrown away.</td></tr>
+<tr><td><code>split</code></td><td><code>true</code> moves documentation, man pages and translations (English is kept) into a second "docs" file next to the layer. Nothing is deleted; licence files stay. A list of paths splits those paths instead.</td></tr>
+<tr><td><code>compress</code></td><td>Overrides the image's compression for this layer only.</td></tr>
+<tr><td><code>recommends</code>, <code>foreign_arch</code></td><td>Override the image settings for this layer (a foreign architecture carries on to the layers above).</td></tr>
+<tr><td><code>include</code>, <code>exclude</code></td><td>debootstrap seeds only: extra packages for, or packages left out of, debootstrap itself.</td></tr>
+<tr><td><code>comment</code></td><td>Free text. Doesn't affect the build.</td></tr>
+</table>
+
+<h3>Example: a desktop on top of trixie-mini</h3>
+<pre>[layer.desktop]
+parent = "net"
+comment = "X11 desktop with a login screen"
+packages = ["xserver-xorg", "xinit", "lightdm", "openbox", "lxterminal", "pcmanfm",
+            "fonts-noto-core"]
+files = { "/etc/skel/.config/openbox" = "../my-files/openbox" }
+run = [
+  "id me >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo,audio,video me",
+  "systemctl enable lightdm",
+]
+test = ["test -x /usr/sbin/lightdm"]</pre>
+<p class="note">A <code>run</code> line like <code>echo me:secret | chpasswd</code> puts that password into
+every copy of the image. For an image other people will use, have them set the password
+on first boot instead.</p>
+
+<h3>Layers that build together</h3>
+<p>Layers on the same parent build at the same time; a layer waits only for its own
+parent. A tree shape (a shared <code>core</code> with branches such as <code>desktop</code>,
+<code>server</code>, <code>devtools</code>) builds faster than one long line, and lets you boot just
+the branch you want.</p>
+
+<h2>6. Seeds: where an image starts</h2>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="30%">Seed</th><th>What it does</th></tr>
+<tr><td><code>debootstrap:minbase</code></td><td>Debian (or Ubuntu) built by debootstrap from <code>suite</code> and <code>mirror</code>. The part after the colon is debootstrap's variant: <code>minbase</code> (smallest) or <code>buildd</code>; leave it empty for a standard base. moult writes the image's own sources list and host name, and never copies your build machine's network settings into it.</td></tr>
+<tr><td><code>oci:archlinux:base</code><br><code>oci:ubuntu:24.04</code><br><code>oci:fedora:43</code><br><code>oci:quay.io/fedora/fedora:43</code></td><td>A distro's official container image, downloaded straight from Docker Hub or another registry. No Docker and no package manager for that distro is needed on your machine: an Arch image builds fine on a Debian PC. Downloads are checked against their checksums and unpacked in a sandbox.</td></tr>
+</table>
+<p>The seed layer can have its own <code>packages</code> and <code>run</code> too.</p>
+
+<h3>Notes per distro</h3>
+<ul>
+<li><b>Debian / Ubuntu:</b> package lists are refreshed when older than an hour (set
+<code>MOULT_FORCE_UPDATE=1</code> to refresh now). Locking and fast parallel downloading work fully.</li>
+<li><b>Arch / CachyOS:</b> Arch only supports full upgrades, so every layer's install also
+upgrades what is below it in that layer. Locking pins the version list, but Arch's
+servers keep only the newest versions, so lock right before building.</li>
+<li><b>Fedora:</b> weak dependencies are left out (like Debian's "recommends"). There is
+no parallel pre-download; packages download as each layer installs.</li>
+</ul>
+
+<h2>7. Compiling programs into a layer</h2>
+<p>To put a program you compile from source into an image, without the compiler and
+headers ending up there, give a layer one or more <code>[[layer.NAME.build]]</code> sections.
+The program is compiled in a throw-away sandbox on top of a <b>build layer</b> you
+define (usually called <code>devx</code>, holding the compilers). Only the files the program's
+install step writes are added to the layer.</p>
+<pre>[layer.devx]
+parent = "core"
+comment = "build environment only; not booted"
+packages = ["build-essential", "pkg-config", "autoconf", "automake", "meson", "ninja-build"]
+
+[layer.apps]
+parent = "net"
+packages = ["libgtk-3-0t64"]            # what the program needs to RUN
+
+[[layer.apps.build]]
+name = "myprog"
+on = "devx"                              # the build layer (default "devx")
+source = "/home/me/src/myprog"           # a folder, or a .tar.xz/.tar.gz archive
+packages = ["libgtk-3-dev"]              # extra packages needed only to BUILD
+script = "./configure --prefix=/usr/local &amp;&amp; make -j$JOBS &amp;&amp; make install DESTDIR=$DESTDIR"</pre>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="22%">Key</th><th>Meaning</th></tr>
+<tr><td><code>name</code></td><td>A name for the build (used for its log and cache).</td></tr>
+<tr><td><code>on</code></td><td>The layer whose stack is the build environment. Default <code>devx</code>.</td></tr>
+<tr><td><code>source</code></td><td>A folder (copied in to <code>/build</code>) or an archive (available read-only at <code>/src/FILENAME</code>, so the script unpacks it).</td></tr>
+<tr><td><code>script</code></td><td>The build commands. It must install into <code>$DESTDIR</code>; if nothing lands there, the build fails. <code>$JOBS</code> is a safe number of parallel compile jobs for your machine's memory.</td></tr>
+<tr><td><code>packages</code></td><td>Build-only packages, installed in the throw-away sandbox.</td></tr>
+<tr><td><code>exclude</code>, <code>keep</code></td><td>Folder names to leave out of, or keep in, the copy of a source folder. Left out by default: <code>.git</code>, <code>build</code>, <code>builddir</code>, <code>target</code>, <code>node_modules</code>, <code>__pycache__</code>, <code>.cache</code>.</td></tr>
+<tr><td><code>workdir</code></td><td>Where the source is copied inside the sandbox, if the project insists on a fixed path. Default <code>/build</code>.</td></tr>
+<tr><td><code>env</code></td><td>Extra environment variables for the script, e.g. <code>{ CFLAGS = "-O2" }</code>.</td></tr>
+</table>
+<p>The compiled result is cached by its own fingerprint (source, script, build environment).
+Changing the layer's other packages never recompiles it; editing the source does. Rust
+builds share one download cache for crates.</p>
+
+<h2>8. When does a layer rebuild?</h2>
+<p>A layer is rebuilt when its fingerprint changes. The fingerprint covers:</p>
+<ul>
+<li>the layer's own section (packages, run, test, files, builds, split…),</li>
+<li>its parent's fingerprint, so a change anywhere below rebuilds everything above,</li>
+<li>the image's distro settings (suite, mirror, components, architectures),</li>
+<li>the layer's pinned versions in the lock file,</li>
+<li>the size and date of every file it copies, and the moult version.</li>
+</ul>
+<p>Not included: <code>comment</code> and <code>compress</code>. To repack a layer with a new
+compression, use <code>build --force</code>.</p>
+<p>Old builds are not thrown away: switching a layer back to an earlier recipe finds the
+earlier result in the store and reuses it.</p>
+
+<h2>9. Booting the result</h2>
+<p>moult makes the system's files and the initrd that starts them; the kernel and the boot
+loader are yours (any kernel with aufs, squashfs and loop built in).</p>
+
+<h3>One file: flatten</h3>
+<pre>./moult.py flatten IMAGE --top LAYER [--out FILE] [--comp xz|zstd|lz4|gzip]</pre>
+<p>Merges the chain from the seed up to <code>LAYER</code> (default: the image's last layer)
+into one squashfs file. Default output: <code>STORE/out/IMAGE-LAYER-flat.sfs</code>, compressed
+with xz. This is the same kind of file as the <code>base.sfs</code> or <code>puppy.sfs</code> of a
+Puppy Linux / Fatdog-style system, or the squashfs of a live CD, and can replace it.</p>
+
+<h3>Separate layers: assemble</h3>
+<pre>./moult.py assemble IMAGE --top LAYER [--out FOLDER]</pre>
+<p>Puts the layer files of that chain into <code>STORE/out/IMAGE/</code>, numbered bottom first
+(<code>00-trixie-mini-core.sfs</code>, <code>01-trixie-mini-net.sfs</code>…) with a
+<code>layers.txt</code> listing the order. Any "docs" companion files are placed beside
+them. Stack them in that order, bottom first: on a Puppy-style system the <code>00-</code>
+file is the base and the others are loaded as extra modules.</p>
+
+<h3>The initrd</h3>
+<p>An initrd is the small start-up system the kernel runs first. It finds the layer
+files, stacks them and hands over to the real system. moult comes with one, in the
+<code>initrd</code> folder. Build it once, as root:</p>
+<pre>initrd/build-initrd.sh /boot/initrd-moult</pre>
+<p>Its boot script started as the init of James Budiono's Fatdog64 / Bulldog Linux initrd
+and was modified for moult (the changes are listed in <code>initrd/README.md</code>). Around it
+the build script puts Debian's busybox and, if your machine has them from a package, disk
+tools such as cryptsetup, lvm, e2fsck and ntfs-3g, plus CPU microcode. It needs
+<code>cpio</code>, <code>mksquashfs</code> and, on Debian or Ubuntu, <code>apt-get</code> to download busybox
+(or set <code>BUSYBOX=</code> to a static busybox).</p>
+<p>Then point your boot loader at your kernel and this initrd, and tell it where the
+layers are on the kernel command line, for example:</p>
+<pre>basesfs=direct:device:nvme0n1p2:boot/base.sfs
+kernelmodules=direct:device:nvme0n1p2:boot/kernel-modules-6.18.63.sfs
+extrasfs1=device:nvme0n1p2:boot/desktop.sfs
+savefile=direct:device:nvme0n1p2:save
+newinit=/sbin/init</pre>
+<p><code>basesfs</code> is the bottom layer (a flattened image, or the <code>00-</code> file from
+<code>assemble</code>); <code>extrasfs1</code>, <code>extrasfs2</code>… stack more layers on top in that order;
+<code>savefile</code> is a folder or file that keeps your changes between boots. Devices can be
+named <code>label:NAME</code> or <code>uuid:UUID</code> instead. The kernel must have squashfs, loop,
+aufs and the driver for that disk built in.</p>
+<p class="note">If a boot stops, add <code>showerr</code> to see the initrd's messages, or
+<code>earlyshell</code> / <code>lateshell</code> for a shell before or after the layers are stacked.</p>
+
+<h3>aufs or overlay output</h3>
+<p>When a layer deletes a file from the layer below, that deletion has to be recorded in
+the layer file. aufs and overlayfs record it differently:</p>
+<ul>
+<li><code>output = "aufs"</code> (default): deletions are written as aufs <code>.wh.</code> files.
+Use this for systems that stack layers with aufs (Puppy, Fatdog and relatives). It is
+what moult's initrd expects.</li>
+<li><code>output = "overlay"</code>: deletions are written the overlayfs way. Use this if your
+boot setup stacks the layers with overlayfs.</li>
+</ul>
+<p>Flattened files contain no deletions, so this setting doesn't matter for <code>flatten</code>.</p>
+
+<p class="note">Images have an empty machine ID on purpose: every computer that boots
+the image creates its own on first boot. Images also contain no host name or DNS
+settings from the machine that built them.</p>
+
+<h2>10. Keeping your computer usable while it builds</h2>
+<p>Building a big image is heavy work. moult protects the rest of your desktop:</p>
+<ul>
+<li>On systemd machines, <code>build</code>, <code>lock</code> and <code>flatten</code> run in their own
+resource group: low CPU and disk priority, and a memory ceiling (70% of RAM) so a runaway
+build is stopped before it freezes the machine.</li>
+<li>Before each heavy step, moult waits while the machine is busy (high load or less than
+about 1.5 GB of free memory) and says so in the log: "waiting — load …". It carries on by
+itself when there is room. <code>MOULT_NO_WAIT=1</code> turns the waiting off.</li>
+<li>Compile jobs are limited by free memory (about 700 MB per job, at most 6).</li>
+</ul>
+<p>How many layers build at once: <code>build -j N</code> (default 2). On a machine with 16 GB
+or more, <code>-j 4</code> is usually fine.</p>
+
+<h2>11. The store, and cleaning it</h2>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="30%">Folder in the store</th><th>What it holds</th></tr>
+<tr><td><code>layers/HASH/</code></td><td>One built layer: <code>tree/</code> (its unpacked files), <code>layer.sfs</code>, <code>meta.json</code> (sizes, times) and <code>build.log</code>.</td></tr>
+<tr><td><code>builds/NAME-HASH/</code></td><td>Compiled programs and their <code>build.log</code>.</td></tr>
+<tr><td><code>cache/</code></td><td>Shared downloads: packages, package lists, container image parts, pip/npm/cargo caches. Safe to delete; it is downloaded again when needed.</td></tr>
+<tr><td><code>out/</code></td><td>The results of <code>flatten</code> and <code>assemble</code>.</td></tr>
+<tr><td><code>tmp/</code></td><td>Scratch space, cleaned up automatically.</td></tr>
+</table>
+<p>To remove layers that no image uses any more:</p>
+<pre>./moult.py gc          # shows what would be removed and how much space it frees
+./moult.py gc -y       # removes it</pre>
+<p class="note"><b>Important:</b> <code>gc</code> only knows about image files in moult's own
+<code>images</code> folder. Layers of an image file kept anywhere else count as unused and
+are deleted by <code>gc -y</code>. Keep your image files in <code>images</code>, or check the
+list without <code>-y</code> first.</p>
+
+<h2>12. Hardware check: hwneeds</h2>
+<pre>./moult.py hwneeds [--kernel RELEASE] [--modules-root /] [--list FILE]</pre>
+<p>Looks at the devices in the running computer and works out which kernel modules (and
+their firmware files) they need, compared with everything the kernel ships. This tells
+you how small a modules/firmware layer could be for one machine. <code>--modules-root</code>
+is where the kernel's modules and firmware live (default <code>/</code>); <code>--list</code> saves
+the list of needed modules to a file.</p>
+
+<h2>13. When something goes wrong</h2>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="34%">What you see</th><th>What to do</th></tr>
+<tr><td><code>[layer] FAILED — log: …/build.log</code></td><td>Open that log. The last lines show the command that failed and why (a misspelt package name is the usual cause).</td></tr>
+<tr><td><code>building needs root</code></td><td>Run moult as root (<code>sudo ./moult.py …</code>).</td></tr>
+<tr><td><code>bwrap: Unknown option --overlay-src</code></td><td>Your bubblewrap is older than 0.11. Install a newer one.</td></tr>
+<tr><td>A package version "not found" or 404 errors</td><td>The lock file pins a version the distro no longer offers: run <code>lock</code> again.</td></tr>
+<tr><td><code>unknown parent</code> / <code>needs a parent or a seed</code></td><td>A typo in a layer's <code>parent</code>, or a bottom layer without <code>seed</code>.</td></tr>
+<tr><td>moult says "waiting" for a long time</td><td>The machine is busy or short of memory. Close something heavy, or set <code>MOULT_NO_WAIT=1</code> if you are sure.</td></tr>
+<tr><td><code>layer is zstd-compressed and no zstd tool is installed</code></td><td>Install zstd (needed for some official images, e.g. Fedora's).</td></tr>
+<tr><td>"waiting for another moult/skin process using the … package cache"</td><td>Another build is using the same distro's download cache. It continues when that one finishes.</td></tr>
+</table>
+<p>To look inside a layer after a build: <code>./moult.py shell IMAGE --layer NAME</code>.</p>
+
+<h2>14. Command summary</h2>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="40%">Command</th><th>What it does</th></tr>
+<tr><td><code>plan IMAGE</code></td><td>Show layers, fingerprints, what is built, and which build together.</td></tr>
+<tr><td><code>lock IMAGE [LAYER…] [-j N]</code></td><td>Pin exact package versions (all layers, or only the named ones).</td></tr>
+<tr><td><code>build IMAGE [LAYER…] [-j N] [--force]</code></td><td>Build whatever is missing.</td></tr>
+<tr><td><code>shell IMAGE [--layer L] [-c CMD]</code></td><td>Throw-away root shell (or one command) inside a layer.</td></tr>
+<tr><td><code>flatten IMAGE [--top L] [--out F] [--comp C]</code></td><td>Merge a chain into one squashfs file.</td></tr>
+<tr><td><code>assemble IMAGE [--top L] [--out D]</code></td><td>Collect a chain's layer files, numbered in boot order.</td></tr>
+<tr><td><code>gc [-y]</code></td><td>Remove layers no image file in <code>images/</code> uses.</td></tr>
+<tr><td><code>hwneeds [--kernel R] [--modules-root D] [--list F]</code></td><td>Modules and firmware this computer's hardware needs.</td></tr>
+</table>
+<p><code>IMAGE</code> is a path to a <code>.toml</code> file, or a name in the <code>images</code> folder.</p>
+<p>Environment variables: <code>MOULT_STORE</code> (store folder), <code>MOULT_NO_WAIT=1</code>
+(don't wait for a quiet machine), <code>MOULT_FORCE_UPDATE=1</code> (refresh Debian/Ubuntu package
+lists now).</p>
+
+</body>
+</html>

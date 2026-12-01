@@ -1,0 +1,1945 @@
+#!/bin/ash
+# init - start the system (1st stage - before switch root)
+# (C) James Budiono 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2023
+# License: GNU GPL Version 3 or later
+# Modified 2026 by Marcos M Contant for Chameleon trixie and moult: merged /usr,
+# extrasfs=, kernel-module version check, newinit fallback (see initrd/README.md)
+#
+# What it does:
+# - load all modules for known hardware
+# - load base.sfs, load savefile, create tmpfs layer if requested
+# - start network, if requested
+# - build stacked fs and switch to a new root
+
+#
+# versions
+# 1.0 - Mar 2012 - initial release
+# 1.1 - Mar 2012 - support for kernel without devtmpfs, change file locations, no more rc.sysinit
+# 1.2 - Mar 2012 - add local support for base.sfs
+# 1.3 - Apr 2012 - add search support for savefile, nocoldplug
+# 1.4 - Apr 2012 - add multisession support
+# 1.5 - Apr 2012 - add keepvar option --- /var in savefile is now cleared by default
+# 1.6 - Apr 2012 - :dev: in ;device: savefile/basesfs does not need /dev prefix		
+# 1.7 - May 2012 - nocoldplug is now default using minimal modules; coldplug still available as parameter
+#                  add devwait and loadmodules
+# 1.8 - May 2012 - aufs-root-id now exported in BOOTSTATE, also ensure BOOTSTATE is never overwritten
+# 1.9 - May 2012 - add savefile device permission config settings; remove broken usb-disk-wait; 
+#                  devwait renamed to waitdev
+# 1.10 - May 2012 - local basesfs device is mounted r/w, if devsave=devbase then devsave is bind-mounted to devbase
+# 1.11 - June 2012 - add base2ram parameter
+# 1.12 - June 2012 - multisession - instead of loading the first "n" session, "n" now means
+#                    don't load the last "n" sessions (default n=0) - same meaning as in puppy
+# 1.13 - July 2012 - fixes for loading read-only savefile; fixes for determining savefile filename
+#                    (only last extension is now stripped); multisession savefiles already prepended with
+#                    $MULTI_PREFIX
+# 1.14 - Oct 2012 - for Fatdog 610; search is always enabled (search=1), use search=0 for old behaviour
+# 1.15 - Nov 2012 - enable kernel polling (block.events_dfl_poll_msecs) by default
+# 1.16 - Nov 2012 - error log now goes a file if showerr is not used, add debuginitrd parameter
+# 1.17 - Jan 2013 - add LVM support
+# 1.18 - Jan 2013 - /var will keep its symlinks
+# 1.19 - Jan 2013 - add support for cryptsetup using "dmcrypt" variant of crypt, improve savefile search
+# 1.20 - Jan 2013 - add support for "savedir" - save session into a directory instead of a loop mounted savefile.
+#                 - uuid and label can now be prefixes instead of the fullname/uuid.
+#                 - add "dofsck" - fsck (and fix) filesystems before mounting
+# 1.21 - Jan 2013 - remove "savedir" - both basesfs and savefile can now use both savefile and directory.
+#                   "+" option for path are now removed, to use entire device use "/" (root) as path.
+# 1.22 - Jan 2013 - add support for mdadm (linux software raid)
+# 1.23 - Feb 2013 - deprecate losetup_klibc, use cryptsetup even for losetup encrypted files
+# 1.24 - Mar 2013 - add "lateshell"
+# 1.25 - Jun 2013 - bugfix for load_session whiteout handling, also ro+wh now setup for pup_save
+#                   keepvar is now on by default, only deleting /var/run /var/lock[s], /var/cache
+# 1.26 - Jun 2013 - add base2ram=expand to expand basesfs before loading
+# 1.27 - Jul 2013 - do not look at nand* for savefiles/sfs
+# 1.28 - Feb 2014 - add label/uuid for multisession
+# 1.29 - Mar 2014 - don't fail if kernel-modules.sfs doesn't exist, use blank.sfs instead
+# 1.30 - May 2014 - add adhoc networking
+# 1.31 - Oct 2014 - SAVEDEVICE_CHMOD and friends are configurable
+# 1.32 - Jan 2015 - handle pkeys
+# 1.33 - Dec 2015 - support posixovl
+# 1.34 - Jan 2016 - support key{n} for dmcrypt/cryptsetup encryption
+# 1.35 - Apr 2016 - base2ram fixes for non-default BASE_SFS_DEFAULT_PATH
+# 1.36 - Jun 2016 - basesfs accepts "ram"/"expand" prefix as an alternative to base2ram
+# 1.37 - Jan 2017 - fix tmpfs permissions
+# 1.38 - Dec 2017 - fix label/uuid:label:uuid (step)
+# 1.39 - Dec 2017 - add support for mergeinitrd{n}
+# 1.40 - Dec 2017 - extend waitdev to support multiple wait points, we only use the first one
+# 1.41 - Dec 2017 - fix nasty regression caused by busybox changes: external basesfs in NTFS will cause kernel panic
+# 1.42 - Jan 2018 - support TZ - to support running with hwclock set to localtime
+# 1.43 - Oct 2018 - autoswitch basesfs=initrd to basesfs=local if can't find basesfs in initrd
+# 1.44 - Nov 2018 - bail out if not PID 1
+# 1.45 - Nov 2018 - SAVEDEVICE_CHMOD -> SAVEDEVICE_MODE, SAVEDEVICE_UMASK -> gone, add SAVEDEVICE_MODE_STRICT for vfat
+# 1.46 - Oct 2019 - bbshell and bbhook. bbhook is processed before bbshell
+# 1.47 - Nov 2019 - net supports "wait" parameter, move process_net after process_keys
+# 1.48 - Feb 2020 - support "ntfsnoperm"
+# 1.49 - Feb 2020 - SAVEDEVICE_MODE_STRICT also applies when "ntfsnoperm" is used
+# 1.50 - Mar 2020 - recognise dmcrypt LUKS savefile/partition even without _dmcrypt_
+# 1.51 - Mar 2020 - supports btrfs with compression ("btrfscompress")
+# 1.52 - May 2023 - support ntfs3
+#
+# Once booted, boot-time information is made available in $BOOTSTATE_PATH 
+# (default is /etc/BOOTSTATE)
+#
+#### boot parameters 
+# blacklist - list of modules to be blacklisted, comma-separated (default none)
+# loadmodules - list of modules to be loaded, comma-separated (default none)
+# waitdev - number of seconds to wait for device to settle, so that it can be detected,
+#           before continuing with boot process (default zero)
+#           waitdev=n:n:n ... - we only use the first digit.
+# coldplug  - probe and load all modules here and now - otherwise, only $MIN_MODULES get loaded
+# withlvm   - activate lvm ("with lvm")
+# withmdadm - activate mdadm linux software raid ("with mdadm")
+# dofsck    - fsck filesystems before mounting (only ext2/3/4 and fat supported for now)
+#
+# mergeinitrd{n} - load and merge initrd with the running copy
+#           This parameter is used before basesfs is loaded, its purpose is to
+#           load basesfs from a secondary initrd - bypassing slow BIOSes and bootloaders
+#           Usage: mergeinitrd{n}=[wait:]location:path:[crypt]:[init-func] (wait, crypt, init-func optional)
+# 			- location can be one of the following
+#				- local       - search all local devices for the given initrd path
+#				- usb         - search all usb devices for the given initrd path
+#				- device:dev  - specific device (dev is sda1, sda2, sdc, etc)
+#				- label:label - specific label
+#				- uuid:uuid   - specific
+#           - path is the additional initrd's location.
+#           - wait means that the system will pause for user to press Enter. Useful if you
+#             want to switch disks or USB during boot time.
+#           Or you can specify merginitrd{n}=ask - and ask for parameter at boot time
+#           For stability purposes, mergeinitrd can only add files, not overwrite existing files.
+#           [init-func] is an optional initialisation function that will be called
+#           after successful merging. It must be marked executable, and it is **sourced**
+#           from the main init, so this function must return, it cannot fail or exit.
+#           It's done this way so this init-func has all access to main init's variables
+#           and can take over from main-init too, if need be.
+# 
+# basesfs - location of the base.sfs basesfs=[option:]type:params (default initrd)
+#			allowable types & their parameters
+#			- initrd:path (path optional)
+#			- cifs:user:pass:unc:path (path optional, if user=+ then ask user/pass)
+#			- device:dev:path[:crypt] - specific device (path optional)
+#			- label:label:path[:crypt] - specific label (path optional)
+#			- uuid:uuid:path[:crypt] - specific uuid (path optional)
+#			- local:path[:crypt] or usb:path[:crypt] (path optional) - look in all local/usb devices
+#			- nbd:host:port[:crypt]
+#			- ask - ask during boot
+#			- none - dont load basesfs
+#			Note: basesfs is always mounted read-only except for local devices, which is mounted rw
+#			Note: "crypt" denotes whether the device/partition is encrypted. Not the basesfs file.
+#				  basesfs file is also assumed encrypted if it has the word "_crypt_" in it.
+#           Note: "crypt" can be either "crypt" or "dmcrypt" - the first one will use cryptoloop,
+#                 the second one will use dm-crypt (cryptsetup/luks)
+#           Note: starting from 1.36, basesfs accepts "options" as prefix:
+#                 - ram (this loads external basesfs to ram - same as base2ram=yes)
+#                 - expand (this loads to RAM and expands basesfs - same as base2ram=expand)
+#                 - direct - this is ignored, for compat only with savefile layer of the same name
+#                 This is now the preferred method to do that. base2ram is deprecated
+#
+# base2ram - if set to yes (base2ram=yes), the basesfs will be copied to RAM and loaded from there.
+#            applicable for all basesfs except "initrd" - "initrd" basesfs is already in RAM.
+#            if set to expand (base2ram=expand), the basesfs will be expanded before copied and loaded.
+#            applicable for all (including initrd)
+#            As for 1.36 this is a legacy parameter. Use "ram"/"expand" prefix in basesfs instead.
+# 
+# savefile - location of the save file - savefile=layer:location or "none" (default: direct:local)
+# 			 - layer options
+#			 	- ram - use tmpfs as intermediary layer
+#			 	- direct - use savefile directly - when possible (default)
+#			 	- none - use only tmpfs, ignore location
+#				- ask - ask during boot
+# 			 - location types
+#				- local:path[:crypt] - search all local devices for save file (path optional) (default)
+#				- usb:path[:crypt] - search all usb devices for save file (path optional)
+#				- device:dev:path[:crypt] - specific device (path optional)
+#				- label:label:path[:crypt] - specific label (path optional)
+#				- uuid:uuid:path[:crypt] - specific uuid (path optional)
+#				- cifs:user:pass:unc:path (path optional) 
+#                   --> If user=+, ask for user/pass
+#					--> Note: any + in unc or path will be replaced with username.
+# 				- nbd:host:port[:crypt]
+#				- multi:dev:path:n - load in multisession mode, dev & path optional 
+#                   --> default dev = first dvd drive (sr0), n = don't load the last n sessions
+#					--> dev isn't necessarily a dvd, it could be harddisk too ...
+#               - multi:label:label:path:n 
+#                 multi:uuid:uuid:path:n
+#                 multi:device:dev:path:n
+#                   --> new format to specify multisession device by device, label or uuid
+#			 Note: "crypt" denotes whether the device/partition is encrypted. Not the savefile file.
+#				   savefile file is also assumed encrypted if it has the word "_crypt_" in it.
+#            Note: "crypt" can be either "crypt" or "dmcrypt" - the first one will use cryptoloop,
+#                  the second one will use dm-crypt (cryptsetup/luks)
+#			 Note: read-only savefile (ie located on read-only device) can be used 
+#            Note: savefile can be on the same devices as basesfs - but only for local devices.
+#                  For non-local devices (cifs, nbd) - they MUST BE different devices.
+#            Note: directory access on cifs and vfat requires tmpfs. Otherwise crash (cifs) or read-only (vfat)
+#
+# search - search for savefiles in the path. Only applicable for "savefile", and only if location is local or usb.
+#		   search[=depth] - how deep the search should be, default is 1
+#		   How search is done:
+#		   - savefile path is broken down into its path and filename component. 
+#		   - filename component is broken down to its name and extensions, only name is used
+#		   - look inside the path, for all files with starting with name
+#		   - repeat this in all devices.
+#		   If only one savefile is found, it will automatically be used.
+#		   Otherwise, the system will ask which one to use.
+#          Note: search=0 will use an old, simple-minded search. Will always use the first savefile found,
+#                and file searched is the exact filename specified. 
+#
+# noxino - aufs noxino option (=do not use external inode table).
+# XINO_PATH - path to the aufs xino (if empty, will be set by system as needed)
+#		   DO NO USE THESE unless absolutely necessary (ie troubleshooting purposes)
+#
+# enctype - encryption type (default "aes")
+#			this is used by both savefile and basesfs. 
+#           for "dmcrypt", this list the options for cryptsetup
+#
+# key{n} - key1, key2, key3 ... load keyfile for use with dmcrypt
+#          Usage: key{n}=[wait:]type:id:path:[crypt] (wait, crypt optional)
+#		   - [wait:]device:dev:path[:crypt] - specific device 
+#		   - [wait:]label:label:path[:crypt] - specific label
+#		   - [wait:]uuid:uuid:path[:crypt] - specific uuid
+#          - ask - ask for parameter at boot time
+#          
+#          Note: if "wait" is given, system will wait for Enter key at boot.
+#                This is to give time for user to insert media containing the key.
+#          Note: if "crypt" or "dmcrypt" is given, it is assumed that the
+#                partition that holds the key is encrypted.
+#          Note: key1, key2 etc must be sequential. If a number is missing
+#                the rest of the keys are ignored.
+#          Note: keys are used in order specified. E.g. if you specify
+#                basesfs with dmcrypt, then a key is consumed.
+#                If you the save partition is dmcrypt-ed, again another key
+#                is consumed. Same for the savefile. Actual number of keys
+#                consumed depends on who many dmcrypt-ed stuff are used.
+#          Note: keyfiles are not used while loading keys themselves.
+#
+# net - configure network net=[wait:]type:dev:params (default none)
+#		allowable types & their parameters
+#		- wired:dev:dhcp ("dhcp" can be omitted)
+#		- wired:dev:ip:ip-address:netmask:gateway:dns (gateway and dns is optional)
+#		- wpa|wpa2:ssid:pass:dev:dhcp ("dhcp" can be omitted)
+#		- wpa|wpa2:ssid:pass:dev:ip:ip-address:netmask:gateway:dns
+#       - adhoc:ssid:channel:dev:ip:ip-address:netmask:gateway:dns
+#		- ask - ask during boot
+#		Note: more to be added: wep, open
+#		Note: net will automatically enable coldplug
+#       Note: if "wait" is given, system will wait for Enter key at boot.
+#             This is to give time for user to unplug the USB before network is connected
+#
+# keepvar - do not remove files in /var when starting up (debugging options)
+#
+# showerr - display output of stderr on screen (otherwise it's logged to /dev/initrd.err)
+# debuginitrd - turn on shell tracing in initrd (set -x)
+# earlyshell  - get a shell as early as possible (default false). Type exit to continue.
+# lateshell   - get a shell just after establishment of aufs new_root, before cleanup and switch root
+#               (default false). Type exit to continue.
+# bbshell     - get a shell just before basesfs is loaded (before-basesfs-shell)
+# bbhook=file - source a file just before basesfs is loaded (before-basesfs-hook)
+#
+# pkeys - boot-time keymap and font. 
+# posixovl - use posixovl for mounting vfat/cifs filesystems
+#            Note: because posixovl can't be unmounted cleanly, using it will
+#            also force "dofsck" automatically at boot
+# ntfsnoperm - don't use permissions when mounting NTFS. Fallback to using uid/guid stuff
+#            - note: if you use this, you cannot use savedir in NTFS.
+# usentfs3 - use ntfs3 kernel driver to mount NTFS instead of ntfs-3g
+#          - note: if you use this, you cannot use savedir in NTFS
+# btrfscompress=[lzo|zstd] - enable compression when mounting btrfs filesystem
+# TZ - timezone (Unix style, not glibc style). Will be used to set kernel timezone.
+#
+# these are implemented by /sbin/coldplug.sh, thus only takes effect when "coldplug" is used
+# DRV_DEBUG - show coldplug activity details
+# DRV_WAIT  - time to wait (in seconds) before coldplug re-scanning
+# DRV_LOADER - which loader to use: legacy/modern (default legacy)
+
+### bail out unless we're PID 1
+[ $$ -eq 1 ] || exit 1
+
+### configuration parameters
+
+### default values
+GENUINE_FATDOG_INITRD=true
+
+# list of modules to be loaded when full-coldplugging is not used
+MIN_MODULES=""		 	# "ehci-hcd usb-storage ums-realtek" if not compiled in
+MIN_MODULES_DELAY=1	 	# seconds extra delay for min-modules to get ready (1 is good)
+DEFAULT_DEVICE_DELAY=3
+
+# save device security
+SAVEDEVICE_GROUP=${SAVEDEVICE_GROUP:-users}	# default group with access to savedevice
+SAVEDEVICE_GID=${SAVEDEVICE_GID:-500}		# gid of the above, if the group can't be found in /etc/group
+SAVEDEVICE_MODE=${SAVEDEVICE_MODE:-755}	    # mode for savedevice, forced to 775 for vfat/ntfs (when ntfsnoperm is used) unless SAVEDEVICE_MODE_STRICT is set
+#SAVEDEVICE_MODE_STRICT=                    # empty by default
+
+# paths & devices for savefile, basesfs and multisession
+#XINO_PATH= # default is blank
+BASE_SFS_DEFAULT=ram:local
+BASE_SFS_DEFAULT_PATH=/fd64.sfs
+SAVEFILE_DEFAULT=direct:local
+SAVEFILE_DEFAULT_PATH=/fd64save.ext4
+MULTI_DEVICE_DEFAULT=sr0
+
+# alternative defaults if we can't find $BASE_SFS_DEFAULT_PATH in initrd
+NOINITRD_BASE_SFS_DEFAULT=local # replaces BASE_SFS_DEFAULT
+
+# misc
+DMCRYPT_DEVNAME_DEFAULT=dmcrypt
+ENCTYPE_DEFAULT=aes
+WIFI_ENABLE_TIMEOUT=${WIFI_ENABLE_TIMEOUT:-100}	# unit of 1/10 seconds, max time to wait for wifi connection
+MODULE_SFS=kernel-modules.sfs
+BLANK_SFS=/usr/share/blank.sfs
+KERNEL_POLL_MSECS=${KERNEL_POLL_MSECS:-5000}	# default kernel polling value if unset
+BOOT_KEYMAPS=/usr/lib/boot/keymaps
+BOOT_FONTS=/usr/lib/boot/consolefonts
+BOOT_FONTMAPS=/usr/lib/boot/consoletrans
+KEYFILE=/tmp/keyfile
+KEYNO=1          # start with 1
+ENABLE_KEYFILE=  # enabled after process_keys is completed
+
+BOOTSTATE_PATH=/etc/BOOTSTATE
+export BOOTSTATE_PATH
+
+### mount locations
+AUFS_ROOT=/aufs
+NEW_ROOT=$AUFS_ROOT/new_root
+MODULE_SFS_MOUNT=$AUFS_ROOT/${MODULE_SFS%.sfs}
+BASELINE_MOUNT=$AUFS_ROOT/pup_init
+TMPFS_MOUNT=$AUFS_ROOT/pup_rw
+BASE_SFS_MOUNT=$AUFS_ROOT/pup_ro
+SAVEFILE_MOUNT=$AUFS_ROOT/pup_save
+BASE_SFS_DEV_MOUNT=$AUFS_ROOT/devbase
+SAVE_DEV_MOUNT=$AUFS_ROOT/devsave
+MULTI_MOUNT=$AUFS_ROOT/pup_multi
+MULTI_PREFIX=multi-						# this is always exported in BOOTSTATE 
+
+SAVE_DEV_PROTO=$SAVE_DEV_MOUNT			# this is always exported in BOOTSTATE
+SAVEFILE_PROTO=$SAVEFILE_DEFAULT_PATH	# this is always exported in BOOTSTATE
+
+### runtime variables - capture the system boot-up state
+CONFIGURED_NET=		# dev:ip or dev:dhcp - network device configured by init
+BASE_SFS_PATH=		# path to the actual base sfs file used
+SAVEFILE_PATH=  	# path to the actual save file used
+SAVEFILE_DEVICE=	# device where the save file is located
+BASE_SFS_DEVICE=	# device where the base sfs is located
+BASE_SFS_BIND=		# if not blank, basesfs is bind-mounted instead of loopback-mounted
+SAVEFILE_BIND=		# if not blank, savefile is bind-mounted instead of loopback-mounted
+ENCTYPE=			# encryption type
+SEARCH_DEPTH=1		# default depth of "search" parameter
+MULTI_DEVICE=		# multisession device
+AUFS_ROOT_ID=		# the aufs id for the aufs root filesystem
+DMCRYPT_DEVNAME=	# this will list the dmcrypt devices used by the system
+DOFSCK=				# if not blank, fsck filesystem before mounting it
+MODULE_SFS_LOADED=  # set once kernel modules is loaded
+EXTRA_SFS_MOUNTS=	# space-separated list of mountpoints for extrasfs1, extrasfs2, ... (see process_extrasfs)
+
+### utilities - decz
+# decz - decrements counter, and return true when it is zero
+# $1 - name of variable to be decremented
+decz() {
+	local curval
+	eval "curval=\$$1"
+	curval=$((curval-1))
+	[ $curval -le 0 ] && return 0
+	eval "$1=$curval"
+	return 1
+}
+
+### utilities - replace marker with given string
+# $1 - marker, $2 - replacement string, $3 - variable name containing the string to replace
+expand_marker() {
+	local curval repeat	
+	
+	eval "curval=\$$3"
+	repeat=true
+	until [ -z "$repeat" ]; do
+		case $curval in
+			*$1*)
+				#echo replacing ${curval%%$1*}$1${curval#*$1} with ${curval%%$1*}$2${curval#*$1}
+				curval=${curval%%$1*}$2${curval#*$1}
+				;;
+			*)
+				repeat=
+				;;
+		esac
+	done
+	eval "$3=$curval"
+}
+
+### utilities - print variable name and its contents
+# $1 - name of variable to print
+dump_var() {
+	eval "echo $1=\'\$$1\'"
+}
+
+### utilities - export important variables to BOOTSTATE
+# $1 - where to export to 
+export_boot_state() {
+	exec 3>&1 1> $1
+	dump_var GENUINE_FATDOG_INITRD
+	dump_var AUFS_ROOT
+	dump_var BASELINE_MOUNT	
+	dump_var MODULE_SFS_MOUNT	
+	dump_var SAVE_DEV_PROTO
+	dump_var SAVEFILE_PROTO
+	dump_var MULTI_PREFIX
+
+	[ "$TMPFS_MOUNT" ] && dump_var TMPFS_MOUNT
+	[ "$BASE_SFS_MOUNT" ] && dump_var BASE_SFS_MOUNT
+	[ "$SAVEFILE_MOUNT" ] && dump_var SAVEFILE_MOUNT
+	[ "$CONFIGURED_NET" ] && dump_var CONFIGURED_NET
+	
+	[ -e "$BASE_SFS_DEV_MOUNT" ] && dump_var BASE_SFS_DEV_MOUNT
+	[ -e "$SAVE_DEV_MOUNT" ] && dump_var SAVE_DEV_MOUNT
+	
+	[ "$BASE_SFS_PATH" ] && dump_var BASE_SFS_PATH	
+	[ "$SAVEFILE_PATH" ] && dump_var SAVEFILE_PATH
+	[ "$SAVEFILE_DEVICE" ] && dump_var SAVEFILE_DEVICE
+	[ "$BASE_SFS_DEVICE" ] && dump_var BASE_SFS_DEVICE
+	[ "$BASE_SFS_BIND" ] && dump_var BASE_SFS_BIND
+	[ "$SAVEFILE_BIND" ] && dump_var SAVEFILE_BIND
+	
+	[ "$MULTI_MOUNT" ] && dump_var MULTI_MOUNT
+	[ "$MULTI_DEVICE" ] && dump_var MULTI_DEVICE
+	
+	[ "$AUFS_ROOT_ID" ] && dump_var AUFS_ROOT_ID
+	
+	[ "$ENCTYPE" ] && dump_var ENCTYPE
+	[ "$DMCRYPT_DEVNAME" ] && dump_var DMCRYPT_DEVNAME
+
+	[ "$ntfsnoperm" ] && dump_var ntfsnoperm
+	[ "$usentfs3" ] && dump_var usentfs3
+	exec 1>&- 1>&3 3>&-
+}
+
+### utilities - get user & password
+# $1 prompt, $2 - default user, $3 - default password
+# only prompt for password if user is "+", otherwise use defaults are used
+# return: user & pass variable
+get_user_pass() {
+	user=$2 pass=$3
+	if [ "$2" = "+" ]; then
+		read -p "$1 user: " user 2>&1
+		read -s -p "password: " pass 2>&1
+		echo
+	fi
+}
+
+### utilities - setup loop device for encrypted device
+# $1 device, return value = mountdev
+losetup_encrypted() {
+	# convert cryptoloop enctype to cryptsetup's
+	ENCTYPE="-M plain -c ${enctype:-$ENCTYPE_DEFAULT}-cbc-plain -h plain" 
+	open_dmcrypt "$@"
+	return
+	
+	### deprecated - cryptoloop no longer exist in newer kernels
+	local pass
+	ENCTYPE=${enctype:-$ENCTYPE_DEFAULT} # from parameter
+	modprobe cryptoloop	
+	mountdev=$(losetup -f)
+	read -s -p "crypt password: " pass 2>&1
+	echo $pass | losetup-klibc -p 0 -e $ENCTYPE $mountdev $1
+	unset pass
+	echo
+}
+
+### utilities - open dm-crypt device using cryptsetup
+# $1 device, return value = mountdev
+open_dmcrypt() {
+	local count keyfile
+	count=0 keyfile=
+	while [ -e /dev/mapper/$DMCRYPT_DEVNAME_DEFAULT$count ]; do count=$(( $count + 1 )); done
+	[ "$ENABLE_KEYFILE" ] && [ -r $KEYFILE-$KEYNO ] && 
+	keyfile="--key-file $KEYFILE-$KEYNO" &&	echo "Using key$KEYNO" && : $((KEYNO=KEYNO+1))
+	cryptsetup open $keyfile ${ENCTYPE:=$enctype} $1 $DMCRYPT_DEVNAME_DEFAULT$count 2>&1 
+	mountdev=/dev/mapper/$DMCRYPT_DEVNAME_DEFAULT$count	
+	DMCRYPT_DEVNAME="$DMCRYPT_DEVNAME$mountdev "
+}
+
+### utilities - perform fsck on device 
+# $-fstype, $2 device
+perform_fsck() {
+	case $1 in
+		ext*) e2fsck -y $2 ;;
+		vfat) dosfsck -y $2 ;;
+	esac
+}
+
+### utilities - mount helper
+# $1-suffix $2-original mountpoint
+mount_posixovl() {
+	local mtpoint=$2-$1 orig=$2			
+	if grep -q posixovl /proc/cmdline && type posixovl > /dev/null; then
+		posixovl -F $orig -- -o attr_timeout=300,entry_timeout=300,negative_timeout=300,kernel_cache,allow_other
+		#mkdir -p $mtpoint
+		#mount -o move $orig $mtpoint
+		#posixovl -F -S $mtpoint $orig -- -o attr_timeout=300,entry_timeout=300,negative_timeout=300,kernel_cache,allow_other
+	fi
+	return 0; # always successful
+}
+
+### utilities - mount helper 
+### mount encrypted device & use ntfs-3g if partition type if ntfs
+# if $1 is "crypt" or "dmcrypt", device is encrypted - the rest of the parameters are shifted
+# otherwise, $1 device, $2 mount point, $3 "-o", $4 any other options
+# return true if mount successful, otherwise false
+mount_device() {
+	local EXIT_CODE fstype SAVEDEVICE_UMASK
+	SAVEDEVICE_UMASK=$(printf '%0.3o\n' $(( 0777 ^ 0$SAVEDEVICE_MODE ))) # for ntfs, vfat
+	[ "$SAVEDEVICE_MODE_STRICT" ] || SAVEDEVICE_UMASK=002 # force mode to 775 for ntfs, vfat
+	
+	# check for encrypted device
+	local prevmount mountdev=$1 
+	case "$1" in
+		crypt)	  losetup_encrypted $2; shift; ;; # drop the "crypt" keyword
+		dmcrypt)  open_dmcrypt $2; shift ;; # drop the "dmcrypt" keyword
+		*)  # check for unidentifed dmcrypt
+			[ "$(guess_fstype $1)" = "crypto_LUKS" ] &&
+			open_dmcrypt $1 ;;
+	esac
+	shift # drop the original device, use "mountdev" instead
+	
+	# check if already mounted - if yes, bind mount
+	prevmount=$(awk -v mountdev="$mountdev" '$1 == mountdev { print $2; exit }' /proc/mounts)
+	if [ $prevmount ]; then
+		echo bind-mount $prevmount to $1
+		mount -o bind $prevmount $1
+		return
+	fi
+		
+	# check for ntfs, vfat & ext2
+	get_savedevice_gid
+	fstype=$(guess_fstype $mountdev)
+	[ "$DOFSCK" ] && perform_fsck "$fstype" $mountdev
+	case "$fstype" in
+		ntfs)
+			if [ "$usentfs3" ]; then
+				mount -t ntfs3 $mountdev $1 -o rw,nohidden,iocharset=utf8,gid=$GID,umask=$SAVEDEVICE_UMASK,$3
+			else
+				false
+			fi ||
+			# ntfs-3g - if r/w fails fallback to r/o mount (then on to kernel ntfs driver)
+			if [ "$ntfsnoperm" ]; then
+				false
+			else
+				ntfs-3g $mountdev $1   -o permissions,$3
+			fi ||
+			ntfs-3g $mountdev $1       -o    gid=$GID,umask=$SAVEDEVICE_UMASK,$3 ||
+			ntfs-3g $mountdev $1       -o ro,gid=$GID,umask=$SAVEDEVICE_UMASK,$3 ||
+			mount -t ntfs $mountdev $1 -o ro,gid=$GID,umask=$SAVEDEVICE_UMASK,$3
+			;;
+		vfat)
+			mount $mountdev $1 -o umask=$SAVEDEVICE_UMASK,gid=$GID,utf8,quiet,$3 &&
+			mount_posixovl vfat $1
+			;;
+		f2fs) # conflicts with xfs, need explicit type
+			mount -t f2fs $mountdev $*
+			;;
+		btrfs)
+			# use compression if requested and possible
+			if [ "$btrfscompress" ]; then
+				mount -t btrfs $mountdev $1 -o compress=$btrfscompress,$3 ||
+				mount -t btrfs $mountdev $*
+			else
+				mount -t btrfs $mountdev $*
+			fi
+			# btrfs needs special XINO_PATH
+			# note: default aufs fallback to /tmp/.aufs.xino won't work
+			# because /tmp is deleted after switch root
+			[ "$XINO_PATH" ] || XINO_PATH=/dev/shm/.aufs.xino
+			;;
+		*)
+			mount $mountdev $*
+			;;
+	esac
+	EXIT_CODE=$?
+	if [ $EXIT_CODE -eq 0 ]; then
+		chgrp $GID $1
+		chmod $SAVEDEVICE_MODE $1		
+	fi
+	return $EXIT_CODE
+}
+# returns the GID of "savedev" group - if GID is already defined, will use that one
+get_savedevice_gid() {
+	[ "$GID" ] && return
+	GID=$(awk -F: "/^$SAVEDEVICE_GROUP:/ {print \$3}" /etc/group)
+	[ -z "$GID" ] && GID=$SAVEDEVICE_GID
+}
+
+### utilities - unmount device
+# $1-path
+umount_device() {
+	local dev=$(awk -v mnt=$1 'mnt==$2 {print $1}' /proc/mounts)
+	umount -d $dev
+	case $dev in
+		*$DMCRYPT_DEVNAME_DEFAULT*)
+			cryptsetup close ${dev##*/} ;;
+	esac
+}
+
+### utilities - mount helper for loopback file
+# if loopback filename has "_crypt_" or "_dmcrypt_" in it, assume it's encrypted
+# $1 loopback file, $2 mount point, $3 "-o", $4 any other options
+# return true if mount successful, otherwise false
+# also returns USE_TMPFS=true if it thinks that tmpfs is needed,
+#              BIND_MOUNT=true if $1 is bind-mounted instead of looped
+mount_loop() {
+	local mountdev exit_code
+	if [ -d $1 ]; then
+		### directory - perform bind-mount
+		BIND_MOUNT=true
+		mount $1 $2 -o bind,$4
+		exit_code=$?
+		if  [ $exit_code -eq 0 ]; then
+			# make sure we operate with the right access rights		
+			get_savedevice_gid
+			chgrp $GID $2
+			chmod $SAVEDEVICE_MODE $2
+			
+			# always use tmpfs for certain filesystems (otherwise kernel panic or read-only fs)
+			case $(awk -v mnt=$2 '$2==mnt {print $3}' /proc/mounts) in
+				vfat|cifs|fuse.posixovl) USE_TMPFS=true ;;
+			esac
+		fi
+		return $exit_code
+		
+	else
+		### everything else, assume a file - perform loopback
+		BIND_MOUNT=
+		case ${1##/} in 
+		*_crypt_*)
+			mount_device "crypt" $* 
+			;;
+		*_dmcrypt_*)
+			mount_device "dmcrypt" $* 
+			;;	
+		*)
+			# check for unidentifed dmcrypt
+			if [ "$(guess_fstype "$1")" = "crypto_LUKS" ]; then
+				mount_device "dmcrypt" $* 
+			else
+				mountdev=$(losetup -f)
+				losetup $mountdev $1 || return
+				shift 	# drop the original loopback file	
+				mount_device $mountdev $*			
+			fi 
+			;;
+		esac		
+	fi
+}
+
+
+### utilities - find local device that contains savefile / basesfs
+# find local devices that has basesfs/savefile in it all known block devices
+# $1 - name of return variable
+# $2 - basesfs / savefile path (cannot be blank)
+# $3 - filter based on readlink value of /sys/block
+find_local_device() {
+	local result dev blockdev partitions
+	local prevmount mntpoint mountdev
+
+	result=
+	mkdir /mnt/tmp	
+	echo -n "Looking in "
+	for blockdev in $(ls /sys/block | grep -vE "^loop|^nbd|^ram|^nand"); do
+		partitions=$(ls -d /sys/block/$blockdev/${blockdev}* | sed "s_/sys/block/$blockdev/__")
+		partitions=${partitions:-$blockdev}	
+		for dev in $partitions; do
+			echo -n "$dev "
+			if readlink /sys/block/$blockdev | grep -q "$3"; then
+
+				# mount device if not mounted, otherwise use existing mount
+				mntpoint=/mnt/tmp mountdev=/dev/$dev
+				prevmount=$(awk -v mountdev="$mountdev" '$1 == mountdev { print $2; exit }' /proc/mounts)
+				[ $prevmount ] && mntpoint=$prevmount || mount $mountdev $mntpoint 
+				
+				# mount it to see if the file exist
+				if [ -e $mntpoint/$2 ]; then
+					result=$mountdev
+					echo -n "- found"
+					[ -z $prevmount ] && umount -f $mntpoint
+					break 2
+				fi
+				[ -z $prevmount ] && umount -f $mntpoint
+			fi
+		done
+	done
+	
+	echo
+	rmdir /mnt/tmp
+	eval "$1=$result"
+}
+
+
+### utilities - find the device and savefile to use
+# find local devices that has savefile pattern in all known block devices
+# $1 - name of return variable (for device)
+# $2 - basesfs / savefile path (cannot be blank)
+# $3 - filter based on readlink value of /sys/block
+# $4 - name of return variable (for savefile path)
+find_and_choose_local_device() {	
+	local dev spath sname blockdev partitions
+	local result p count choose
+	local prevmount mntpoint mountdev
+	
+	spath=${2%/*}; sname=${2##*/}; sname=${sname%.*}
+	[ "$spath" = "$2" ] && spath=	# special case - no path specified
+	count=0; result=
+	
+	# look for all savefiles in all devices
+	mkdir -p /mnt/tmp
+	echo -n "Looking in "
+	for blockdev in $(ls /sys/block | grep -vE "^loop|^nbd|^ram|^nand"); do
+		partitions=$(ls -d /sys/block/$blockdev/${blockdev}* | sed "s_/sys/block/$blockdev/__")
+		partitions=${partitions:-$blockdev}
+		for dev in $partitions; do
+			echo -n "$dev "	
+			if readlink /sys/block/$blockdev | grep -q "$3"; then
+
+				# mount device if not mounted, otherwise use existing mount
+				mntpoint=/mnt/tmp mountdev=/dev/$dev
+				prevmount=$(awk -v mountdev="$mountdev" '$1 == mountdev { print $2; exit }' /proc/mounts)
+				[ $prevmount ] && mntpoint=$prevmount || mount $mountdev $mntpoint 
+				
+				# look for and record all savefiles found
+				while read -r p; do
+					if [ "$p" ]; then
+						count=$(($count + 1))
+						result="$result\n$p"
+					fi
+				done << EOF
+				$(find $mntpoint/$spath -maxdepth $SEARCH_DEPTH -name "$sname*" | sed "s|^${mntpoint}/|${mountdev}:|")
+EOF
+				[ -z $prevmount ] && umount -f $mntpoint
+			fi
+		done
+	done
+	echo
+	rmdir /mnt/tmp
+	
+	# choose device and savefile
+	if [ $count -ne 0 ]; then
+		if [ $count -eq 1 ];then
+			choose=1
+		else
+			bold="\e[1m"; unbold="\e[0m"
+			echo -e "\n${bold}Please choose savefile to use:${unbold}"
+			
+			# this complicated-looking code gets the device labels and prints the choices
+			{ blkid | sed '/LABEL/ !d; s/ .*LABEL="//; s/".*$//'
+			  echo ===savefile===; echo -e $result
+			} | awk -F: ' { 
+				if ($0 ~ /===savefile===/) count=1
+				else if (count == "") labels[$1]=$2
+				else if ($0 != "") 
+				printf ( "[%d] %s (%s) --> %s\n", count++, $1, labels[$1], $2 ) }'
+			echo -ne "\nYour choice [none]: "
+			read choose
+		fi
+		if [ $choose ]; then		
+			eval "$1=$(echo -e $result | awk -F: "NR-1 == $choose {print \$1}")"
+			[ $4 ] && eval "$4=$(echo -e $result | awk -F: "NR-1 == $choose {print \$2}")"
+		fi		
+	fi
+}
+
+
+### cmdline processing - blacklist
+INITRD_CONF=/etc/modprobe.d/initrd.conf
+process_blacklist() {
+	[ -z "$blacklist" ] && return
+	mkdir -p /etc/modprobe.d
+	OIFS="$IFS"; IFS=,
+	for p in $blacklist; do
+		echo blacklist $p >> $INITRD_CONF
+	done
+	IFS="$OIFS"
+	[ -e $INITRD_CONF ] && cp $INITRD_CONF $BASELINE_MOUNT/$INITRD_CONF
+}
+
+
+### cmdline processing - loadmodules and coldplug 
+process_loadmodules() {	
+	# load all modules if asked or if "net" specified, otherwise load minimal set of modules	
+	if  [ $net ] || grep -q coldplug /proc/cmdline; then 
+		. /sbin/coldplug.sh	
+		
+	elif [ "$MIN_MODULES" ]; then
+		# load modules needed to access savefile and usb keyboard
+		echo "Loading modules needed to access disk drives and usb keyboard ..."
+		for p in $MIN_MODULES; do modprobe $p; done
+		sleep $MIN_MODULES_DELAY # wait for these modules to get ready
+		
+		# disable loading of hid modules - either compiled in, or use loadmodules parameter
+		find /usr/lib/modules -name "hid-*" | sed 's_.*/__; s/.ko//' | xargs -n 1 modprobe & 
+	fi
+	
+	# load extra modules if requested - if modules need time to get ready, use "waitdev"
+	[ $loadmodules ] && for p in $(echo $loadmodules | sed 'y/,/ /'); do modprobe $p; done
+}
+
+
+### cmdline processing - waitdev
+# wait for devices: sleep a specified number of seconds
+process_waitdev() {
+	waitdev=${waitdev:-$DEFAULT_DEVICE_DELAY}
+	if [ "$waitdev" ]; then
+		OIFS="$IFS"; IFS=: ; set -- $waitdev; IFS="$OIFS"
+		if [ "$1" ] && [ "$1" -gt 0 ]; then
+			echo "Waiting $1 seconds for devices to be ready ..."
+			sleep "$1"
+		fi		
+	fi
+}
+
+
+### cmdline processing - basesfs - mount helper
+# $1 - text to print
+# $2 - basesfs device
+# $3 - basesfs path (if "/", mount entire partition)
+# $4 - if "crypt" - device is encrypted
+mount_local_basesfs() {
+	BASE_SFS_DEVICE=$2
+	BASE_SFS_PATH=${3:-$BASE_SFS_DEFAULT_PATH}
+	echo "$1$2 $4 on $BASE_SFS_PATH"			
+	mkdir -p $BASE_SFS_DEV_MOUNT $BASELINE_MOUNT/$BASE_SFS_DEV_MOUNT
+	mount_device $4 $2 $BASE_SFS_DEV_MOUNT # -o ro 
+	! mount_loop $BASE_SFS_DEV_MOUNT/$BASE_SFS_PATH $BASE_SFS_MOUNT && BASE_SFS_MOUNT= # -o ro && BASE_SFS_MOUNT=		
+}
+
+### cmdline processing - basesfs
+process_basesfs() {
+	# check if basesfs is in initrd, if not, use alternate defaults
+	if [ $BASE_SFS_DEFAULT = initrd ]; then
+		! [ -e $BASE_SFS_DEFAULT_PATH ] && BASE_SFS_DEFAULT=$NOINITRD_BASE_SFS_DEFAULT
+	fi
+
+	#
+	BIND_MOUNT= # clear 
+	[ "$basesfs" = "ask" ] && read -p "basesfs=" basesfs 2>&1
+	basesfs=${basesfs:-$BASE_SFS_DEFAULT}
+	OIFS="$IFS"; IFS=":"; set -- $basesfs; IFS="$OIFS"		
+
+	# process ram/expand first
+	case $1 in
+		ram)    base2ram=yes; shift ;;
+		expand) base2ram=expand; shift ;;
+		direct) shift ;; # ignored
+	esac
+	
+	echo -n "Loading base sfs from "	
+	case $1 in
+		initrd)
+			# initrd:/path
+			[ "$base2ram" = "yes" ] && base2ram=no	# already in ram
+			BASE_SFS_PATH=${2:-$BASE_SFS_DEFAULT_PATH}
+			echo "initrd: file $BASE_SFS_PATH" 
+			! mount_loop $BASE_SFS_PATH $BASE_SFS_MOUNT -o ro && BASE_SFS_MOUNT=
+			;;
+		cifs)
+			# cifs:user:pass:unc:path
+			BASE_SFS_PATH=${5:-$BASE_SFS_DEFAULT_PATH}
+			echo "cifs: $4 on $BASE_SFS_PATH"
+			get_user_pass cifs $2 $3			
+			mkdir -p $BASE_SFS_DEV_MOUNT $BASELINE_MOUNT/$BASE_SFS_DEV_MOUNT
+			mount.cifs $4 $BASE_SFS_DEV_MOUNT -o ro,sec=ntlmv2,user=$user,pass=$pass 
+			mount_posixovl cifs $SAVE_DEV_MOUNT
+			! mount_loop $BASE_SFS_DEV_MOUNT/$BASE_SFS_PATH $BASE_SFS_MOUNT -o ro && BASE_SFS_MOUNT=
+			unset user pass
+			;;
+		device|label|uuid)
+			# device:dev:path[:crypt]
+			# label:label:path[:crypt]
+			# uuid:label:path[:crypt]			
+			if [ "$1" = "device" ]; then
+				mount_local_basesfs "" /dev/$2 $3 $4
+			else
+				mount_local_basesfs "$1 $2 -> "  $(blkid | grep -im 1 $1=\"$2\\b.\*\" | sed 's/:.*//') $3 $4
+			fi			
+			;;
+		local|usb)
+			# local:path[:crypt] or usb:path[:crypt]
+			BASE_SFS_PATH=${2:-$BASE_SFS_DEFAULT_PATH}
+			echo "$1, searching for $BASE_SFS_PATH"
+			case $1 in
+				local) find_local_device BASE_SFS_DEVICE "$BASE_SFS_PATH" ;;
+				usb) find_local_device BASE_SFS_DEVICE "$BASE_SFS_PATH" usb ;;
+			esac
+			if [ "$BASE_SFS_DEVICE" ]; then
+				echo -n "Loading base sfs from "
+				mount_local_basesfs "" $BASE_SFS_DEVICE $BASE_SFS_PATH $3
+			else
+				echo "Cannot find $BASE_SFS_PATH from anywhere."
+				BASE_SFS_MOUNT=
+			fi
+			;;
+		nbd)
+			# nbd:host:port[:crypt]
+			echo "nbd $2:$3 $4"
+			modprobe nbd
+			nbd-client $2 $3 /dev/nbd0
+			! mount_device $4 /dev/nbd0 $BASE_SFS_MOUNT -o ro && BASE_SFS_MOUNT=
+			;;
+		none)
+			echo -e "\r\e[KNot using base sfs."
+			BASE_SFS_MOUNT=
+			;;		
+		*)
+			echo "unknown type $1, ignored." 
+			BASE_SFS_MOUNT=
+			;;
+	esac
+	BASE_SFS_BIND=$BIND_MOUNT
+
+	[ -z "$BASE_SFS_MOUNT" -a "$1" != "none" ] && echo "Cannot load base sfs."
+}
+
+### cmdline processing - extrasfs{n} - mount helper
+# Deliberately kept separate from mount_local_basesfs (not shared/refactored)
+# so this new code can't affect the already-working basesfs path.
+# $1-text to print, $2-device, $3-path, $4-crypt(optional), $5-mountpoint to use
+mount_local_extrasfs() {
+	local devmount=$5-dev
+	echo "$1$2 $4 on $3"
+	if [ "$2" = "$BASE_SFS_DEVICE" ]; then
+		# same device basesfs is already on (the common case - extrasfs
+		# modules usually live alongside basesfs) - reuse its mount
+		# instead of mounting the same block device again.
+		devmount=$BASE_SFS_DEV_MOUNT
+	else
+		mkdir -p $devmount $BASELINE_MOUNT/$devmount
+		mount_device $4 $2 $devmount
+	fi
+	! mount_loop $devmount/$3 $5 -o ro && THIS_EXTRA_MOUNT=
+}
+
+### cmdline processing - extrasfs{n} where n=1,2,3... (mirrors process_mergeinitrd's
+# numbered-suffix loop, and reuses basesfs's "type:params" syntax so
+# extrasfs1=device:sda2:path matches how basesfs= is already written on this
+# system's cmdline). Each is mounted the same way basesfs is - loop-mount +
+# aufs branch - NOT via the kernel-modules.sfs bind-mount-into-/lib trick,
+# so a squashed Debian tree's own /lib (a symlink to usr/lib, same as
+# basesfs and, since the fix alongside this one, the initrd's own /lib too)
+# merges into the aufs stack without any type mismatch.
+process_single_extrasfs() {
+	local extrasfsval=$1 n=$2 mnt=$AUFS_ROOT/extrasfs$2 extradev extra2ram=
+	THIS_EXTRA_MOUNT=$mnt
+	# $BASELINE_MOUNT/$mnt is the placeholder that lets the post-union
+	# "mount -o move $p $NEW_ROOT/$p" (main, near the end) find a target -
+	# every other branch (basesfs, savefile, tmpfs, kernel-modules, multi)
+	# gets one pre-created at baseline setup time; extrasfs is dynamic
+	# (n=1,2,3...) so it has to make its own here instead.
+	mkdir -p $mnt $BASELINE_MOUNT/$mnt
+	OIFS="$IFS"; IFS=":"; set -- $extrasfsval; IFS="$OIFS"
+
+	# ram/expand/direct prefix - same convention basesfs already uses
+	# (this system's real boot entries write e.g.
+	# "extrasfs=ram:device:sda2:/01100110/kernel-modules-cb.sfs", so this
+	# isn't optional - without it, "ram" itself would fall through to the
+	# "unknown type" case below and the whole thing would be silently
+	# ignored).
+	case $1 in
+		ram)    extra2ram=yes; shift ;;
+		expand) extra2ram=expand; shift ;;
+		direct) shift ;; # ignored, this is the default anyway
+	esac
+
+	case $1 in
+		initrd)
+			if [ "$2" ]; then
+				! mount_loop $2 $mnt -o ro && THIS_EXTRA_MOUNT=
+			else
+				echo "extrasfs$n: initrd type needs a path, ignored."
+				THIS_EXTRA_MOUNT=
+			fi
+			;;
+		device)
+			# device:dev:path[:crypt]
+			mount_local_extrasfs "" /dev/$2 "$3" "$4" $mnt
+			;;
+		label|uuid)
+			# label:label:path[:crypt] / uuid:uuid:path[:crypt]
+			mount_local_extrasfs "$1 $2 -> " $(blkid | grep -im 1 $1=\"$2\\b.\*\" | sed 's/:.*//') "$3" "$4" $mnt
+			;;
+		local|usb)
+			# local:path[:crypt] or usb:path[:crypt]
+			case $1 in
+				local) find_local_device extradev "$2" ;;
+				usb) find_local_device extradev "$2" usb ;;
+			esac
+			if [ "$extradev" ]; then
+				mount_local_extrasfs "" $extradev "$2" "$3" $mnt
+			else
+				echo "extrasfs$n: cannot find $2 from anywhere."
+				THIS_EXTRA_MOUNT=
+			fi
+			;;
+		none|"")
+			THIS_EXTRA_MOUNT=
+			;;
+		*)
+			echo "extrasfs$n: unknown type $1, ignored."
+			THIS_EXTRA_MOUNT=
+			;;
+	esac
+
+	# copy to RAM if requested and the mount above actually succeeded -
+	# same idea as process_base2ram for basesfs: copy the mounted sfs's
+	# raw bytes into the initrd's own (tmpfs) root, then remount from
+	# that copy instead, so the original device no longer needs to stay
+	# available/mounted.
+	[ "$THIS_EXTRA_MOUNT" ] && [ "$extra2ram" ] && copy_extrasfs_to_ram $mnt "$extra2ram" $n
+
+	[ "$THIS_EXTRA_MOUNT" ] && check_kmod_version $mnt extrasfs$n
+	if [ "$THIS_EXTRA_MOUNT" ]; then
+		EXTRA_SFS_MOUNTS="$EXTRA_SFS_MOUNTS $THIS_EXTRA_MOUNT"
+	else
+		echo "extrasfs$n: failed to load, skipped."
+		rmdir $mnt 2>/dev/null
+	fi
+}
+
+# $1-mountpoint (already mounted from its original device), $2-yes|expand, $3-n
+# Sets/clears the global THIS_EXTRA_MOUNT, same convention as
+# mount_local_extrasfs.
+copy_extrasfs_to_ram() {
+	local mnt=$1 mode=$2 n=$3 mntdev size avail ramfile
+
+	case $mode in
+		yes)
+			echo "Copying extrasfs$n to RAM ..."
+			mntdev=$(awk -v MNT=$mnt '$2 == MNT {print $1; exit}' /proc/mounts)
+			ramfile=/extrasfs$n.sfs
+			[ "$mntdev" ] && dd if=$mntdev of=$ramfile bs=1M 2>/dev/null
+			;;
+		expand)
+			size=$(du -sm $mnt); size=${size%%/*}
+			size=$(( ( $size * 110 ) / 100 )) # 10% larger, ext2 overhead
+			avail=$(df -m $BASELINE_MOUNT | awk 'NR==2 {print $2}')
+			if [ $avail -gt $size ]; then
+				echo "Expanding extrasfs$n ($size MB) to RAM ..."
+				ramfile=/extrasfs$n.ext2
+				dd if=/dev/zero of=$ramfile bs=1M count=0 seek=$size 1>&2
+				mke2fs -m 0 -F $ramfile 1>&2
+				mkdir -p /tmp/newextra$n
+				mount -o loop $ramfile /tmp/newextra$n
+				cp -a $mnt/* /tmp/newextra$n
+				umount -d /tmp/newextra$n; rmdir /tmp/newextra$n
+			else
+				echo "extrasfs$n: not expanding to RAM, need $size MB but only $avail MB available."
+				return
+			fi
+			;;
+	esac
+
+	if [ "$ramfile" ] && [ -e "$ramfile" ]; then
+		umount -d $mnt
+		! mount_loop $ramfile $mnt -o ro && THIS_EXTRA_MOUNT=
+	else
+		echo "extrasfs$n: copy to RAM failed, keeping the original mount."
+	fi
+}
+
+process_extrasfs() {
+	local n=1
+	# bare "extrasfs=" (what every grub entry on this system writes) is
+	# loaded first as extrasfs0, so extrasfs1.. still stack above it.
+	# 2026-09-28: previously ignored entirely.
+	[ "$extrasfs" ] && process_single_extrasfs "$extrasfs" 0
+	while eval test "\$extrasfs$n"; do
+		process_single_extrasfs "$(eval echo \$extrasfs$n)" $n
+		: $((n=n+1))
+	done
+}
+
+### cmdline processing - base2ram
+process_base2ram() {
+	local mntdev size avail
+	# can only do it when basesfs exist and is not bind-mounted
+	if [ "$BASE_SFS_MOUNT" -a -z "$BASE_SFS_BIND" ]; then	
+		# setup 
+		case $base2ram in
+			yes)
+				echo Copying $BASE_SFS_PATH to RAM ...	
+				mntdev=$(awk -v MNT=$BASE_SFS_MOUNT '$2 == MNT {print $1; exit}' /proc/mounts)
+				BASE_SFS_PATH=${BASE_SFS_PATH##*/}
+				dd if=$mntdev of=$BASE_SFS_PATH bs=1M
+				;;
+			
+			expand)
+				size=$(du -sm $BASE_SFS_MOUNT); size=${size%%/*}
+				size=$(( ( $size * 110 ) / 100 )) # make it 10% larger to account for ext2 overheads
+				avail=$(df -m $BASELINE_MOUNT | awk 'NR==2 {print $2}')
+				if [ $avail -gt $size ]; then
+					echo "Expanding $BASE_SFS_PATH ($size MB) to RAM ..."
+					BASE_SFS_PATH=${BASE_SFS_PATH##*/}
+					BASE_SFS_PATH=${BASE_SFS_PATH%.sfs}.ext2
+					dd if=/dev/zero of=$BASE_SFS_PATH bs=1M count=0 seek=$size 1>&2
+					
+					mke2fs -m 0 -F $BASE_SFS_PATH 1>&2
+					mkdir /tmp/newbase; mount -o loop $BASE_SFS_PATH /tmp/newbase
+					cp -a $BASE_SFS_MOUNT/* /tmp/newbase
+					umount -d /tmp/newbase; rmdir /tmp/newbase
+				else 
+					echo "base2ram: Not expanding, need $size MB but only $avail MB is available."
+					base2ram=no
+				fi
+				;;
+			
+		esac
+		
+		# shared yes/expand cleanup
+		case $base2ram in
+			yes|expand)
+				BASE_SFS_DEVICE=
+				umount -d $BASE_SFS_MOUNT
+				if [ -e $BASE_SFS_DEV_MOUNT ]; then
+					umount -d $BASE_SFS_DEV_MOUNT
+					rmdir $BASE_SFS_DEV_MOUNT
+				fi
+				
+				# use RAM copy instead
+				! mount_loop $BASE_SFS_PATH $BASE_SFS_MOUNT -o ro && BASE_SFS_MOUNT=						
+				;;	
+		esac
+	fi
+}
+
+### cmdline processing - search
+process_search() {
+	if [ $search ]; then
+		SEARCH_DEPTH=$search
+#	else # default is now set to 1, this is no longer necessary 
+#		grep -q search /proc/cmdline && SEARCH_DEPTH=1
+	fi
+}
+
+### cmdline processing - savefile - mount helper
+# $1 - text to print
+# $2 - savefile device
+# $3 - savefile path (if "/", mount entire partition)
+# $4 - if "crypt" - device is encrypted
+mount_local_savefile() {
+	SAVEFILE_DEVICE=$2
+	SAVEFILE_PATH=${3:-$SAVEFILE_DEFAULT_PATH}
+	echo "$1$2 $4 on $SAVEFILE_PATH"			
+	mkdir -p $SAVE_DEV_MOUNT $BASELINE_MOUNT/$SAVE_DEV_MOUNT
+	mount_device $4 $2 $SAVE_DEV_MOUNT
+
+	if [ "$ntfsnoperm" ] || [ "$usentfs3" ]; then
+		# if the above are used and the filesystem is actually ntfs, we cannot use savedir
+		# - ntfsnoperm will cause cryptic system failures
+		# - ntfs3 causes data corruption when mixed with ntfs-3g
+		[ -d $SAVE_DEV_MOUNT/$SAVEFILE_PATH ] &&
+		[ "$(guess_fstype $2)" = "ntfs" ] &&
+		echo "$SAVEFILE_PATH ignored: 'ntfsnoperm' or 'usentfs3' disables savedir support." &&
+		SAVEFILE_MOUNT= &&
+		return 1 
+	fi
+
+	! mount_loop $SAVE_DEV_MOUNT/$SAVEFILE_PATH $SAVEFILE_MOUNT && SAVEFILE_MOUNT=
+}
+
+### cmdline processing - savefile - load session from multisession device
+# $1-device $2-mountpoint, $3-savefile path, $4-don't load loading the last n session
+load_session() {
+	local spath sname depth sname max_session
+	spath=${3%/*}; sname=${3##*/}; sname=${MULTI_PREFIX}${sname%.*}
+	[ "$spath" = "$3" ] && spath=	# special case - no path specified
+
+	depth=1 && [ $SEARCH_DEPTH -ne 0 ] && depth=$SEARCH_DEPTH	# how deep to look for files
+	mkdir -p /mnt/tmp /mnt/dvdtmp
+	if mount /dev/"$1" /mnt/dvdtmp; then
+		# count how many sessions there are, and reduce that by the number of sessions to skip
+		max_session=$(find /mnt/dvdtmp/$spath -maxdepth $depth -name "$sname*" | wc -l)
+		[ "$4" ] && max_session=$(( $max_session - $4 )) # reduce by number of sessions to skip
+		
+		while read -r p; do
+			if [ "$p" ];then
+				echo -n "Loading session ${p#/mnt/dvdtmp/} ... "
+				if mount -o loop "$p" /mnt/tmp; then
+					cp -af /mnt/tmp/* /mnt/tmp/.[^.]* /mnt/tmp/..?* $2
+					umount -d /mnt/tmp
+					
+					# cleanup deleted files and whiteouts
+					# do it here in the loop --- slower, but we also ensure we deleted big files
+					# earlier so they don't take up valuable RAM space
+					find $2 -name ".wh.*" | while read -r pp; do
+						fname="${pp%.wh.*}${pp#*.wh.}"	# without the .wh. part
+						if [ -e "$fname" ]; then		# if both file and whiteout exist, then ...
+							if [ "$pp" -nt "$fname" ]; then # delete the older one
+								rm -rf "$fname" > /dev/null	# delete the file if older
+							else
+								rm -rf "$pp" > /dev/null	# otherwise delete the whiteout
+							fi
+						fi
+					done
+					echo "done."
+					
+				else
+					echo "failed."
+				fi
+				decz max_session && break
+			fi
+		done << EOF
+		$(find /mnt/dvdtmp/$spath -maxdepth $depth -name "$sname*" | sort)
+EOF
+	fi
+	umount /mnt/dvdtmp	
+}
+
+### cmdline processing - savefile
+process_savefile() {
+	BIND_MOUNT= # clear 
+	[ "$savefile" = "ask" ] && read -p "savefile=" savefile 2>&1
+	savefile=${savefile:-$SAVEFILE_DEFAULT}
+	OIFS="$IFS"; IFS=":"; set -- $savefile; IFS="$OIFS"
+	
+	# initial determination whether to use tmpfs & load savefile
+	USE_TMPFS=
+	case $1 in
+		none)
+			echo "Not using save file."
+			mount -t tmpfs tmpfs $TMPFS_MOUNT -o mode=$SAVEDEVICE_MODE,gid=$SAVEDEVICE_GID
+			SAVEFILE_MOUNT=
+			MULTI_MOUNT=
+			return
+			;;
+		ram)
+			USE_TMPFS=true
+			;;
+	esac
+	
+	# try loading the save file
+	echo -n "Loading savefile from "
+	case $2 in
+		local|usb)
+			# local:path[:crypt]
+			# usb:path[:crypt]
+			SAVEFILE_PATH=${3:-$SAVEFILE_DEFAULT_PATH}
+			echo "$2, searching for $SAVEFILE_PATH ..."	
+			if [ $SEARCH_DEPTH -ne 0 ]; then
+				# complex search
+				case $2 in
+					local) find_and_choose_local_device SAVEFILE_DEVICE "$SAVEFILE_PATH" "" SAVEFILE_PATH ;;
+					usb) find_and_choose_local_device SAVEFILE_DEVICE "$SAVEFILE_PATH" usb SAVEFILE_PATH ;;
+				esac				
+			else
+				# simple search
+				case $2 in
+					local) find_local_device SAVEFILE_DEVICE "$SAVEFILE_PATH" ;;
+					usb) find_local_device SAVEFILE_DEVICE "$SAVEFILE_PATH" usb ;;
+				esac				
+			fi
+			if [ "$SAVEFILE_DEVICE" ]; then
+				echo -n "Loading savefile from "
+				mount_local_savefile "" $SAVEFILE_DEVICE $SAVEFILE_PATH $4
+			else
+				echo "Cannot find $SAVEFILE_PATH from anywhere."
+				SAVEFILE_MOUNT=
+			fi
+			;;
+		device|label|uuid)
+			# device:dev:path[:crypt]
+			# label:label:path[:crypt]
+			# uuid:label:path[:crypt]
+			if [ "$2" = "device" ]; then
+				mount_local_savefile "" /dev/$3 $4 $5
+			else
+				mount_local_savefile "$2 $3 -> " $(blkid | grep -im 1 $2=\"$3\\b.\*\" | sed 's/:.*//') $4 $5
+			fi			
+			;;
+		cifs)
+			# cifs:user:pass:unc:path
+			SAVEFILE_PATH=${6:-$SAVEFILE_DEFAULT_PATH}
+			get_user_pass cifs $3 $4
+			UNC_PATH=$5
+			expand_marker + "$user" UNC_PATH # convert + to usernames
+			expand_marker + "$user" SAVEFILE_PATH  # convert + to usernames
+			echo "cifs $UNC_PATH on $SAVEFILE_PATH"				
+			mkdir -p $SAVE_DEV_MOUNT $BASELINE_MOUNT/$SAVE_DEV_MOUNT
+			mount.cifs $UNC_PATH $SAVE_DEV_MOUNT -o sec=ntlmv2,user=$user,pass=$pass,iocharset=utf8
+			mount_posixovl cifs $SAVE_DEV_MOUNT
+			! mount_loop $SAVE_DEV_MOUNT/$SAVEFILE_PATH $SAVEFILE_MOUNT && SAVEFILE_MOUNT=
+			unset user pass
+			;;
+		nbd)
+			# nbd:host:port[:crypt]
+			modprobe nbd
+			echo "nbd $3:$4 $5"
+			nbd-client $3 $4 /dev/nbd1
+			! mount_device $5 /dev/nbd1 $SAVEFILE_MOUNT && SAVEFILE_MOUNT=
+			;;
+		multi)
+			# multi:dev:path:n (or multi:label/uuid:label/uuid:path:n)
+			echo -n "multisession "
+			case "$3" in
+				"") MULTI_DEVICE=$MULTI_DEVICE_DEFAULT ;; # default
+				label|uuid)
+					echo -n "$3 $4 -> "; 
+					MULTI_DEVICE="$(blkid | grep -im 1 $3=\"$4\\b.\*\" | sed 's/:.*//;s|^/dev/||')"
+					shift
+					;;
+				device)
+					MULTI_DEVICE=$4
+					shift 
+					;;
+				*)  MULTI_DEVICE=$3 ;; # fallback for old format
+			esac
+			if [ "$MULTI_DEVICE" ]; then
+				echo "$MULTI_DEVICE"
+				SAVEFILE_PATH=${4:-$SAVEFILE_DEFAULT_PATH}
+				mount -t tmpfs tmpfs $MULTI_MOUNT -o mode=$SAVEDEVICE_MODE,gid=$SAVEDEVICE_GID
+				mount -t tmpfs tmpfs $SAVEFILE_MOUNT -o mode=$SAVEDEVICE_MODE,gid=$SAVEDEVICE_GID
+				load_session "$MULTI_DEVICE" $MULTI_MOUNT $SAVEFILE_PATH $5
+			else 
+				echo "not found, not enabled."
+				SAVEFILE_MOUNT=
+			fi
+			;;
+		*)
+			echo "unsupported type $2 - ignored."
+			SAVEFILE_MOUNT=
+			;;
+	esac
+	SAVEFILE_BIND=$BIND_MOUNT
+	
+	# decide whether to use tmpfs
+	[ -z "$SAVEFILE_MOUNT" ] && USE_TMPFS=true # if savefile cannot be loaded, always use tmpfs
+	if [ "$USE_TMPFS" ]; then
+		echo "Using RAM as temporary storage."
+		mount -t tmpfs tmpfs $TMPFS_MOUNT -o mode=$SAVEDEVICE_MODE,gid=$SAVEDEVICE_GID
+	else
+		TMPFS_MOUNT=
+	fi
+	
+	# if not using multisession, clear it
+	[ -z "$MULTI_DEVICE" ] && MULTI_MOUNT=
+}
+
+
+### cmdline processing - net
+process_net() {
+	local p
+
+	[ "$net" = "ask" ] && read -p "net=" net 2>&1
+	[ -z "$net" ] && return;
+	OIFS="$IFS"; IFS=":"; set -- $net; IFS="$OIFS"
+
+	[ "$1" = "wait" ] && shift && read -p "About to configure network, press Enter to continue ..." p 2>&1
+
+	echo -n "Configuring network "
+	# network type
+	case $1 in 
+		wired)
+			# wired:dev:dhcp
+			# wired:dev:ip:ip-address:netmask:gateway:dns
+			echo -n "on $2 using "
+			ifconfig $2 up			
+			;;
+		wpa|wpa2)
+			# wpa2:ssid:pass:dev:dhcp
+			# wpa2:ssid:pass:dev:ip:ip-address:netmask:gateway:dns (gateway and dns is optional)
+			echo -n "on $2 ($1) using "
+			ifconfig $4 up
+			wpa_supplicant -B -C/var/run/wpa_supplicant -Dwext -i$4
+			wpa_cli ap_scan 1 > /dev/null
+			wpa_cli add_net 0 > /dev/null
+			wpa_cli set_net 0 ssid \"$2\" > /dev/null
+			wpa_cli set_net 0 psk \"$3\" > /dev/null
+			wpa_cli select_net 0 > /dev/null
+			while [ "$(wpa_cli status | sed -ne '/wpa_state/ {s/wpa_state=//;p}')" != "COMPLETED" ];
+			do 
+				sleep 0.1; decz WIFI_ENABLE_TIMEOUT && return
+			done;
+			iwconfig $4 power off # disable power management
+			shift 2
+			;;
+		adhoc)
+			# adhoc:ssid:channel:dev:ip
+			# adhoc:ssid:channel:dev:ip:ip-address:netmask:gateway:dns
+			ifconfig $4 down
+			iwconfig $4 mode ad-hoc
+			ifconfig $4 up
+			iwconfig $4 essid "$2"
+			iwconfig $4 channel $3
+			iwconfig $4 power off # disable power management
+			shift 2
+			;;
+		*)  echo "- wrong types, not configured."
+			return
+			;;
+	esac
+	
+	# connection type
+	case $3 in
+		""|dhcp)
+			echo "dhcp"
+			udhcpc -i $2 > /dev/null
+			CONFIGURED_NET=$2:dhcp
+			;;
+		ip)
+			echo "static ip $4/$5 gw $6 dns $7"
+			ifconfig $2 $4 netmask $5
+			[ "$6" ] && route add default gw $6
+			[ "$7" ] && echo nameserver $7 > /etc/resolv.conf
+			CONFIGURED_NET=$2:ip
+			;;
+		*)
+			echo "unknown method $3, ignored."
+			;;
+	esac
+	[ -e /etc/resolv.conf ] && cp /etc/resolv.conf $BASELINE_MOUNT/etc/resolv.conf
+	ifconfig lo up	# in any case bring loopback up also	
+}
+
+### cmdline processing - keepvar
+process_keepvar() {
+	if  ! grep -q keepvar /proc/cmdline; then
+		for p in cache lock locks run; do
+			for pp in $SAVEFILE_MOUNT $MULTI_MOUNT; do
+				# delete everything except dirs and symlinks
+				find $pp/var/$p $pp/usr/local/var/$p ! \( -type d -o -type l \) -delete
+			done
+		done
+	else
+		echo "Keeping /var ... "
+	fi	
+}
+
+### enable kernel polling
+enable_kernel_polling() {
+	if ! grep -q block.events_dfl_poll_msecs /proc/cmdline; then # if not explicitly set
+		echo $KERNEL_POLL_MSECS > /sys/module/block/parameters/events_dfl_poll_msecs
+	fi
+}
+
+### cmdline processing - activate LVM support
+# suppy /etc/lvm/lvm.conf via mergeinitrd for more specific configuration
+process_lvm() {
+	if grep -q withlvm /proc/cmdline; then
+		echo "Activating LVM ..."
+		modprobe dm-mod
+		modprobe dm-snapshot
+		/sbin/lvm vgchange -ay --sysinit
+		[ "$DOFSCK" ] && /sbin/lvm vgck
+	fi
+}
+
+### cmdline processing - activate mdadm support
+# suppy /etc/mdadm.conf via mergeinitrd for more specific configuration
+process_mdadm() {
+	if grep -q withmdadm /proc/cmdline; then
+		echo "Activating mdadm ..."
+		/sbin/mdadm --assemble --scan	
+	fi
+}
+
+### cmdline processing - load keymaps and console fonts
+# heavily modified from the original by Barry K
+# assuming the keymaps are in unicode
+process_pkeys() {
+	[ -z "$pkeys" ] && [ -e /etc/keymap ] && read pkeys < /etc/keymap
+	if [ "$pkeys" ]; then
+		# defaults - empty fontmap, iso-8859-1 codepage
+		rm -f /etc/fontmap
+		echo ISO-8859-1 > /etc/codepage	
+
+		keymap=$(ls $BOOT_KEYMAPS/${pkeys}* | sed -ne '1 {s|^.*/||; s|.gz$||; p}')
+		if [ "$keymap" ]; then
+			echo Console keymap set to $keymap
+			echo "$keymap" > /etc/keymap
+			zcat "$BOOT_KEYMAPS/${keymap}.gz" | loadkmap 
+		fi
+		case "$pkeys" in
+			us*) # us with intl support
+				setfont -C /dev/console $BOOT_FONTS/LatGrkCyr-8x16.psfu.gz
+				echo LatGrkCyr-8x16 > /etc/fontmap
+				;;
+			de*|be*|br*|dk*|es*|fi*|fr*|it*|no*|se*|pt*|uk*)
+				modprobe nls_cp850
+				echo 850 > /etc/codepage				
+				setfont -C /dev/console $BOOT_FONTS/LatGrkCyr-8x16.psfu.gz
+				echo LatGrkCyr-8x16 > /etc/fontmap
+				;;
+			cz*|hu*|pl*|ro*|sk*|croat*|slovene*)
+				modprobe nls_cp852
+				modprobe nls_iso8859-2
+				echo 852 > /etc/codepage				
+				setfont -C /dev/console $BOOT_FONTS/LatGrkCyr-8x16.psfu.gz
+				echo LatGrkCyr-8x16 > /etc/fontmap
+				;;
+			*)
+				setfont -C /dev/console $BOOT_FONTS/${pkeys}.psf.gz
+				echo $pkeys > /etc/fontmap
+				;;
+		esac
+	fi
+	# record it for our usage
+	cp /etc/keymap /etc/fontmap /etc/codepage $BASELINE_MOUNT/etc
+}
+
+### cmdline processing - enable fsck is requrested
+process_dofsck() {
+	# enabling posixovl forces fsck since it can't be unmounted cleanly
+	grep -qE "dofsck|posixovl" /proc/cmdline && DOFSCK=yes
+}
+
+### cmdline processing - helper
+# $1-prompt, $2-dev, $3-path, $4-crypt (optional)
+load_keyfile() {
+	local mntpoint
+	echo "$1$2 $3 $4 "
+	mntpoint=/mnt/tmp; mkdir -p $mntpoint
+	mount_device $4 $2 $mntpoint -o ro
+	cp $mntpoint/$3 $KEYFILE
+	umount_device $mntpoint
+	rm -rf $mntpoint
+	[ -r $KEYFILE ] && echo "Loaded." || echo "Failed."
+}
+### cmdline processing - helper
+# $1-keyname, $2-keyval, $3-output-suffix
+process_single_key() {
+	local keyname=$1 keyfile=$2 suffix=$3
+	[ "$keyfile" = "ask" ] && read -p "$1=" keyfile 2>&1
+	[ -z "$keyfile" ] && return;
+	OIFS="$IFS"; IFS=":"; set -- $keyfile; IFS="$OIFS"
+	echo -n "Read $keyname "
+	
+	### where to find the keyfile
+	[ "$1" = "wait" ] && shift && 
+	read -p "... insert key media, then press Enter" 2>&1
+	case $1 in
+		device|label|uuid)
+			# device:dev:path:crypt
+			# label:label:path:crypt
+			# uuid:label:path:crypt
+			if [ "$1" = "device" ]; then
+				load_keyfile "" /dev/$2 $3 $4
+			else
+				load_keyfile "$1 $2 -> " $(blkid | grep -im 1 $1=\"$2\\b.\*\" | sed 's/:.*//') $3 $4
+			fi			
+			;;
+	esac
+	[ -r $KEYFILE ] && mv $KEYFILE $KEYFILE-$suffix
+}
+### cmdline processing - process key{n} where n=1,2,3...
+process_keys() {
+	local n=1
+	while eval test "\$key$n"; do
+		process_single_key key$n "$(eval echo \$key$n)" $n
+		: $((n=n+1))
+	done
+	ENABLE_KEYFILE=yes
+}
+
+### cmdline processing - helper
+# $1-prompt, $2-dev, $3-path, $4-crypt (optional), $5-init functions (optional)
+merge_initrd() {
+	local mntpoint compressor=cat
+	
+	echo "$1$2 $3 $4 "
+	mntpoint=/mnt/tmp; mkdir -p $mntpoint
+	mount_device $4 $2 $mntpoint -o ro
+	case "$3" in
+		*.gz)  compressor="gunzip -c " ;;
+		*.bz2) compressor="bunzips -c " ;;
+		*.xz)  compressor="unxz -c " ;;
+	esac
+	if $compressor $mntpoint/$3 | cpio -d -i; then
+		echo "Merged."
+		# Attempt to load kernel modules if it hasn't been loaded before
+		if [ -z $MODULE_SFS_LOADED ] && [ -e /$MODULE_SFS ]; then
+			umount $MODULE_SFS_MOUNT	
+			mount_kernel_modules
+		fi
+		[ "$5" ] && [ -e "$5" ] && [ -x "$5" ] && . "$5" # execute init functions
+	else
+		echo "Failed."
+	fi
+	umount_device $mntpoint
+	rm -rf $mntpoint
+}
+### cmdline processing - helper
+# $1-initrdname, $2-initrdval, $3-output-suffix
+process_single_mergeinitrd() {
+	local initrdname=$1 initrdfile=$2 suffix=$3
+	local initrddev
+	
+	[ "$initrdfile" = "ask" ] && read -p "$1=" initrdfile 2>&1
+	[ -z "$initrdfile" ] && return;
+	OIFS="$IFS"; IFS=":"; set -- $initrdfile; IFS="$OIFS"
+	#echo $@	
+	echo -n "Merging $initrdname "
+	
+	### where to find the initrdfile
+	[ "$1" = "wait" ] && shift && 
+	read -p "... insert initrd media, then press Enter" 2>&1
+	case $1 in
+		device|label|uuid)
+			# device:dev:path:crypt
+			# label:label:path:crypt
+			# uuid:label:path:crypt
+			if [ "$1" = "device" ]; then
+				merge_initrd "" /dev/$2 "$3" "$4" "$5"
+			else
+				merge_initrd "$1 $2 -> " $(blkid | grep -im 1 $1=\"$2\\b.\*\" | sed 's/:.*//') "$3" "$4" "$5"
+			fi			
+			;;
+		local|usb)
+			# local:path[:crypt] or usb:path[:crypt]
+			echo "$1, searching for $2"
+			case $1 in
+				local) find_local_device initrddev "$2" ;;
+				usb) find_local_device initrddev "$2" usb ;;
+			esac
+			if [ "$initrddev" ]; then
+				echo -n "Loading initrd from "
+				merge_initrd "" $initrddev "$2" "$3" "$4"
+			else
+				echo "Cannot find $2 from anywhere."
+			fi
+			;;
+	esac
+}
+### cmdline processing - process mergeinitrd{n} where n=1,2,3...
+process_mergeinitrd() {
+	local n=1
+	while eval test "\$mergeinitrd$n"; do
+		process_single_mergeinitrd mergeinitrd$n "$(eval echo \$mergeinitrd$n)" $n
+		: $((n=n+1))
+	done
+}
+
+### cmdline processing - wait for a device node to appear, for callers that
+# run before process_waitdev ever gets a chance to. mount_named_kernel_modules
+# runs right after "modprobe squashfs", well before process_waitdev is called
+# (main, near waitdev-and-wait-for-usb-disk) - so waitdev=N on the cmdline is
+# otherwise silently ignored for kernelmodules=device/label/uuid:... on slow
+# (typically USB) disks. Reuses the same waitdev=/DEFAULT_DEVICE_DELAY
+# convention as process_waitdev, but polls instead of a single fixed sleep so
+# a fast device doesn't pay the full delay. $1 - device path to poll for.
+wait_for_device() {
+	local dev=$1 budget=${waitdev%%:*}
+	budget=${budget:-$DEFAULT_DEVICE_DELAY}
+	while [ ! -e "$dev" ] && [ "$budget" -gt 0 ] 2>/dev/null; do
+		sleep 1
+		budget=$((budget - 1))
+	done
+}
+
+# same idea as wait_for_device, but for label:/uuid: where the device name
+# isn't known up front - retries the blkid lookup itself instead of testing
+# a fixed path. $1 - "label" or "uuid", $2 - the value to look for. Echoes
+# the resolved /dev/X path, or nothing if it never showed up.
+wait_for_blkid() {
+	local type=$1 val=$2 budget=${waitdev%%:*} found
+	budget=${budget:-$DEFAULT_DEVICE_DELAY}
+	while :; do
+		found=$(blkid | grep -im 1 $type=\"$val\\b.\*\" | sed 's/:.*//')
+		[ "$found" ] && break
+		[ "$budget" -gt 0 ] 2>/dev/null || break
+		sleep 1
+		budget=$((budget - 1))
+	done
+	echo "$found"
+}
+
+### cmdline processing - kernelmodules= - load a specific kernel-modules-*.sfs
+# directly instead of requiring it pre-merged into the initrd at
+# /kernel-modules.sfs. Same type:params + ram/expand/direct convention as
+# basesfs/extrasfs (deliberately no hyphen in the cmdline name itself -
+# see basesfs/savefile/extrasfs/newinit - a hyphenated kernel cmdline
+# key=value becomes an environment variable ash has no syntax to reference).
+# Runs from mount_kernel_modules(), early in boot (before basesfs/network),
+# so unlike extrasfs it can't reuse an already-mounted device - mounts its
+# own, independently. Waits for the device itself (see wait_for_device above)
+# since it runs too early for process_waitdev's wait to have happened yet.
+# Sets the global KMOD_SFS_MOUNT_OK.
+mount_named_kernel_modules() {
+	local val=$1 mnt=$2 extra2ram= extradev devmount=$AUFS_ROOT/kmod-dev kmod_budget
+	KMOD_SFS_MOUNT_OK=yes
+	OIFS="$IFS"; IFS=":"; set -- $val; IFS="$OIFS"
+	case $1 in
+		ram)    extra2ram=yes; shift ;;
+		expand) extra2ram=expand; shift ;;
+		direct) shift ;; # ignored, this is the default anyway
+	esac
+	case $1 in
+		initrd)
+			if [ "$2" ]; then
+				! mount_loop $2 $mnt -o ro && KMOD_SFS_MOUNT_OK=
+			else
+				echo "kernelmodules: initrd type needs a path, ignored."
+				KMOD_SFS_MOUNT_OK=
+			fi
+			;;
+		device)
+			wait_for_device /dev/$2
+			mkdir -p $devmount
+			mount_device "$4" /dev/$2 $devmount
+			! mount_loop $devmount/$3 $mnt -o ro && KMOD_SFS_MOUNT_OK=
+			;;
+		label|uuid)
+			mkdir -p $devmount
+			mount_device "$4" $(wait_for_blkid $1 $2) $devmount
+			! mount_loop $devmount/$3 $mnt -o ro && KMOD_SFS_MOUNT_OK=
+			;;
+		local|usb)
+			kmod_budget=${waitdev%%:*}; kmod_budget=${kmod_budget:-$DEFAULT_DEVICE_DELAY}
+			while :; do
+				case $1 in
+					local) find_local_device extradev "$2" ;;
+					usb) find_local_device extradev "$2" usb ;;
+				esac
+				[ "$extradev" ] && break
+				[ "$kmod_budget" -gt 0 ] 2>/dev/null || break
+				sleep 1
+				kmod_budget=$((kmod_budget - 1))
+			done
+			if [ "$extradev" ]; then
+				mkdir -p $devmount
+				mount_device "$3" $extradev $devmount
+				! mount_loop $devmount/$2 $mnt -o ro && KMOD_SFS_MOUNT_OK=
+			else
+				echo "kernelmodules: cannot find $2 from anywhere."
+				KMOD_SFS_MOUNT_OK=
+			fi
+			;;
+		*)
+			echo "kernelmodules: unknown type $1, ignored."
+			KMOD_SFS_MOUNT_OK=
+			;;
+	esac
+	if [ "$KMOD_SFS_MOUNT_OK" ] && [ "$extra2ram" ]; then
+		THIS_EXTRA_MOUNT=$mnt
+		copy_extrasfs_to_ram $mnt "$extra2ram" kmod
+		[ -z "$THIS_EXTRA_MOUNT" ] && KMOD_SFS_MOUNT_OK=
+	fi
+}
+
+### modprobe only looks in /lib/modules/$(uname -r) - a modules sfs built for
+# another kernel mounts fine but contributes nothing. Say so loudly.
+# $1-mountpoint, $2-name for the message
+check_kmod_version() {
+	local kver=$(uname -r) d
+	for d in $1/usr/lib/modules $1/lib/modules; do
+		[ -d $d ] || continue
+		[ -d $d/$kver ] && return 0
+		echo "*** $2: has modules for $(ls $d | tr '\n' ' ')but running kernel is $kver - these modules will NOT be used ***"
+		sleep 3
+		return 1
+	done
+}
+
+###
+mount_kernel_modules() {
+	if [ "$kernelmodules" ]; then
+		mount_named_kernel_modules "$kernelmodules" $MODULE_SFS_MOUNT
+		if [ "$KMOD_SFS_MOUNT_OK" ]; then
+			MODULE_SFS_LOADED=yes
+		else
+			echo "kernelmodules=$kernelmodules: failed to load, using blank."
+			mount -o ro,loop $BLANK_SFS $MODULE_SFS_MOUNT
+			return
+		fi
+	elif [ -e /$MODULE_SFS ]; then
+		MODULE_SFS_LOADED=yes
+		mount -o ro,loop /$MODULE_SFS $MODULE_SFS_MOUNT
+	else
+		mount -o ro,loop $BLANK_SFS $MODULE_SFS_MOUNT
+		return
+	fi
+	# usrmerge sfs's (e.g. a trixie kernel-modules sfs with just usr/lib/modules
+	# and no top-level lib at all) don't have $MODULE_SFS_MOUNT/lib - fall back
+	# to usr/lib so kernelmodules= can consume those too, not just the legacy
+	# kernel-modules.sfs layout that ships its own top-level lib/. usr/lib on
+	# a real usrmerge tree also holds loose files (e.g. libau.so*), not just
+	# subdirs like the legacy lib/ was purpose-built for - skip anything that
+	# isn't a directory, or the bind mount fails with "Not a directory".
+	MODULE_LIB_DIR=$MODULE_SFS_MOUNT/lib
+	[ -d "$MODULE_LIB_DIR" ] || MODULE_LIB_DIR=$MODULE_SFS_MOUNT/usr/lib
+	check_kmod_version $MODULE_SFS_MOUNT kernelmodules
+	MODULE_DIRS=$(ls $MODULE_LIB_DIR)
+	for DIR in $MODULE_DIRS; do
+		[ -d "$MODULE_LIB_DIR/$DIR" ] || continue
+		mkdir -p /usr/lib/$DIR
+		mount -o bind $MODULE_LIB_DIR/$DIR /usr/lib/$DIR
+	done
+}
+
+
+######################   main   ##########################
+
+# mount core filesystems
+/bin/mount -t proc proc /proc # mount /proc first so /proc/self/exe works from now
+mount -t sysfs sysfs /sys
+if ! mount -t devtmpfs devtmpfs /dev 2> /null; then		# /dev/null may not exist yet
+	# if no devtmpfs, use tmpfs and use mdev instead
+	mount -t tmpfs tmpfs /dev -o mode=755 # mode 755 is what devtmpfs uses
+	mdev -s
+fi
+[ ! -e /dev/shm ] && mkdir -p /dev/shm
+[ ! -e /dev/pts ] && mkdir -p /dev/pts
+[ "$TZ" ] && hwclock -t # set kernel timezone
+
+# debugging and error logging
+! grep -q showerr /proc/cmdline && exec 2> /dev/initrd.err
+grep -q debuginitrd /proc/cmdline && set -x
+grep -q ntfsnoperm /proc/cmdline && ntfsnoperm=1
+grep -q usentfs3 /proc/cmdline && usentfs3=1
+
+# newinit=/path - switch_root directly to this init inside the new root
+# (e.g. newinit=/sbin/init to hand off to systemd as PID 1)
+NEWINIT=
+for p in $(cat /proc/cmdline); do
+	case $p in
+		newinit=*) NEWINIT=${p#newinit=} ;;
+		# hyphenated key can't be read as an env var from ash - alias it
+		kernel-modules=*) [ "$kernelmodules" ] || kernelmodules=${p#kernel-modules=} ;;
+	esac
+done
+
+# set-up baseline for new root from a copy of ourself
+mkdir -p $BASELINE_MOUNT $TMPFS_MOUNT $NEW_ROOT $BASE_SFS_MOUNT $SAVEFILE_MOUNT $MODULE_SFS_MOUNT $MULTI_MOUNT
+mount -t tmpfs tmpfs $BASELINE_MOUNT -o mode=755
+
+# copy everything which isn't a mount point
+cp -a /bin /etc /home /lib /mnt /opt /root /run /sbin /usr /tmp /var $BASELINE_MOUNT 
+mkdir -p $BASELINE_MOUNT/dev $BASELINE_MOUNT/proc $BASELINE_MOUNT/sys
+mkdir -p $BASELINE_MOUNT/$BASELINE_MOUNT $BASELINE_MOUNT/$TMPFS_MOUNT $BASELINE_MOUNT/$BASE_SFS_MOUNT \
+		 $BASELINE_MOUNT/$SAVEFILE_MOUNT $BASELINE_MOUNT/$MODULE_SFS_MOUNT $BASELINE_MOUNT/$MULTI_MOUNT
+
+# mount kernel modules sfs 
+modprobe squashfs
+mount_kernel_modules
+
+# blacklist before load modules
+process_blacklist
+
+# load modules & coldplug
+enable_kernel_polling
+process_loadmodules
+process_pkeys
+
+# earlyshell - after load modules and pkeys so that usb keyboard works
+grep -q earlyshell /proc/cmdline && echo 'Starting earlyshell. Type "exit" to continue.' && setsid cttyhack /bin/sh
+
+# waitdev and wait for usb disk
+process_waitdev
+
+# mergeinitrd first if needed - after drivers, before anything else
+process_mergeinitrd
+
+# configure mdadm and lvm if requested, after load modules, before basesfs and savefile
+process_dofsck
+process_mdadm # note: mdadm before lvm
+process_lvm
+
+# process keyfile - after load modules, before basesfs and net
+process_keys
+
+# configure network - after load modules, before basesfs
+process_net
+
+# process bbhook and launch bbshell (before-basesfs-shell)
+[ "$bbhook" ] && [ -e "$bbhook" ] && . "$bbhook"
+grep -q bbshell /proc/cmdline && echo 'Starting bbshell. Type "exit" to continue.' && setsid cttyhack /bin/sh
+
+# load base.sfs (from initrd, local, or cifs - thus requires network)
+# BASE_SFS_MOUNT is cleared if base_sfs cannot be loaded
+process_basesfs
+process_base2ram
+
+# load extrasfs1, extrasfs2, ... (supplementary sfs modules stacked above
+# basesfs) - after basesfs, since extrasfs1=device:... can reuse basesfs's
+# already-mounted device; before the branch list is assembled below.
+process_extrasfs
+
+# load savefile (from tmpfs, nbd, cifs, etc)
+# TMPFS_MOUNT and SAVEFILE_MOUNT will be cleared if they are not used
+process_search
+process_savefile
+process_keepvar
+# done with savefile, remove keyfiles
+rm -f ${KEYFILE}*
+
+# stackable filesystem branches for the new root
+BRANCHES=$MODULE_SFS_MOUNT=rr:$BASELINE_MOUNT=rr
+[ "$BASE_SFS_MOUNT" ] && BRANCHES=$BASE_SFS_MOUNT=rr:$BRANCHES
+# extrasfs sits above basesfs but below savefile/tmpfs, matching where
+# load_sfs.sh inserts a runtime-loaded sfs into the already-running aufs
+# stack (INSERT_POINT=1, "below tmpfs and pup_save"). Higher-numbered
+# extrasfsN takes priority over lower-numbered ones.
+for p in $EXTRA_SFS_MOUNTS; do
+	BRANCHES=$p=rr:$BRANCHES
+done
+[ "$MULTI_MOUNT"    ] && BRANCHES=$MULTI_MOUNT=ro+wh:$BRANCHES
+[ "$SAVEFILE_MOUNT" ] &&
+if [ "$TMPFS_MOUNT" ]; then BRANCHES=$SAVEFILE_MOUNT=ro+wh:$BRANCHES
+else BRANCHES=$SAVEFILE_MOUNT:$BRANCHES
+fi
+[ "$TMPFS_MOUNT"    ] && BRANCHES=$TMPFS_MOUNT:$BRANCHES
+
+# set up stackable filesystem for new root
+[ "$XINO_PATH" ] && XINO_PATH="xino=$XINO_PATH"
+grep -q noxino /proc/cmdline && XINO_PATH=noxino
+modprobe aufs
+if ! mount -t aufs -o br:$BRANCHES,$XINO_PATH aufs $NEW_ROOT 2>&1; then
+	echo "Stackable filesystem: Failed to mount read-write, trying read-only ..." 
+	if ! mount -t aufs -o ro,noxino,br:$BRANCHES aufs $NEW_ROOT 2>&1; then
+		echo "Stackable filesystem: Failed. Starting an emergency shell so you can fix it."
+		echo 'Type "exit" to continue, "poweroff" to shutdown, "reboot" to restart system.' 
+		echo "Branches: $BRANCHES" 
+		export_boot_state $BASELINE_MOUNT/$BOOTSTATE_PATH # export state to help us troubleshoot
+		setsid cttyhack sh
+	fi	
+fi
+AUFS_ROOT_ID=$(awk "{ if (\$2 == \"$NEW_ROOT\") { match(\$4,/si=[0-9a-f]*/); print \"si_\" substr(\$4,RSTART+3,RLENGTH-3) }}" /proc/mounts)
+
+# done all processing, export run-time variables before finishing
+# at bottom, and then at top if it is writable
+export_boot_state $BASELINE_MOUNT/$BOOTSTATE_PATH 
+touch $NEW_ROOT/$BOOTSTATE_PATH && export_boot_state $NEW_ROOT/$BOOTSTATE_PATH
+[ -e $BASELINE_MOUNT/etc/resolv.conf ] && cp $BASELINE_MOUNT/etc/resolv.conf $NEW_ROOT/etc/resolv.conf
+
+# lateshell
+grep -q lateshell /proc/cmdline && echo 'Starting lateshell. Type "exit" to continue.' && setsid cttyhack sh
+
+# move our mounts to the new root
+mount -o remount,ro $BASELINE_MOUNT # make the baseline readonly from now
+mount -o move $BASELINE_MOUNT $NEW_ROOT/$BASELINE_MOUNT
+mount -o move $MODULE_SFS_MOUNT $NEW_ROOT/$MODULE_SFS_MOUNT
+[ "$BASE_SFS_MOUNT" ] && mount -o move $BASE_SFS_MOUNT $NEW_ROOT/$BASE_SFS_MOUNT
+for p in $EXTRA_SFS_MOUNTS; do
+	mount -o move $p $NEW_ROOT/$p
+done
+[ "$MULTI_MOUNT"    ] && mount -o move $MULTI_MOUNT $NEW_ROOT/$MULTI_MOUNT
+[ "$SAVEFILE_MOUNT" ] && mount -o move $SAVEFILE_MOUNT $NEW_ROOT/$SAVEFILE_MOUNT
+[ "$TMPFS_MOUNT"    ] && mount -o move $TMPFS_MOUNT $NEW_ROOT/$TMPFS_MOUNT
+[ -e "$BASE_SFS_DEV_MOUNT" ] && mount -o move $BASE_SFS_DEV_MOUNT $NEW_ROOT/$BASE_SFS_DEV_MOUNT 
+[ -e "$SAVE_DEV_MOUNT" ] && mount -o move $SAVE_DEV_MOUNT $NEW_ROOT/$SAVE_DEV_MOUNT 
+
+# remove our modules bind mounts - don't need them anymore
+for DIR in $MODULE_DIRS; do 
+	umount /usr/lib/$DIR
+done
+
+# proc has to be last - /proc/self/exe no longer works after this
+mount -o move /sys $NEW_ROOT/sys
+mount -o move /dev $NEW_ROOT/dev
+mount -o move /proc $NEW_ROOT/proc 
+
+# hotplug will be disabled by base.sfs if required.
+# echo > /proc/sys/kernel/hotplug   
+
+# jump new root and execute the real init (busybox init)
+echo ==== end of initrd ==== 1>&2
+if [ "$NEWINIT" ]; then
+	if [ -e "$NEW_ROOT/$NEWINIT" ]; then
+		echo "Handing off directly to $NEWINIT" 1>&2
+		exec /sbin/switch_root $NEW_ROOT "$NEWINIT"
+	else
+		echo "newinit=$NEWINIT not found in new root, falling back to /sbin/init" 1>&2
+	fi
+fi
+# no init of our own in this initrd: hand over to the new root's /sbin/init
+exec /sbin/switch_root $NEW_ROOT /sbin/init

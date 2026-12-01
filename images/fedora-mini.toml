@@ -1,0 +1,13 @@
+# Fedora from its official image.
+[image]
+name = "fedora-mini"
+distro = "fedora"
+output = "aufs"
+compress = "zstd"
+
+[layer.core]
+seed = "oci:fedora:43"
+
+[layer.tools]
+parent = "core"
+packages = ["htop", "rsync"]

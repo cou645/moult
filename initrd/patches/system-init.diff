@@ -1,0 +1,478 @@
+--- bulldog-2023-04/usr/bin/system-init
++++ initrd/rootfs/usr/bin/system-init
+@@ -2,12 +2,15 @@
+ # init - start the system (1st stage - before switch root)
+ # (C) James Budiono 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2023
+ # License: GNU GPL Version 3 or later
++# Modified 2026 by Marcos M Contant for Chameleon trixie and moult: merged /usr,
++# extrasfs=, kernel-module version check, newinit fallback (see initrd/README.md)
+ #
+ # What it does:
+ # - load all modules for known hardware
+ # - load base.sfs, load savefile, create tmpfs layer if requested
+ # - start network, if requested
+ # - build stacked fs and switch to a new root
++
+ #
+ # versions
+ # 1.0 - Mar 2012 - initial release
+@@ -284,9 +287,9 @@
+ MODULE_SFS=kernel-modules.sfs
+ BLANK_SFS=/usr/share/blank.sfs
+ KERNEL_POLL_MSECS=${KERNEL_POLL_MSECS:-5000}	# default kernel polling value if unset
+-BOOT_KEYMAPS=/lib/boot/keymaps
+-BOOT_FONTS=/lib/boot/consolefonts
+-BOOT_FONTMAPS=/lib/boot/consoletrans
++BOOT_KEYMAPS=/usr/lib/boot/keymaps
++BOOT_FONTS=/usr/lib/boot/consolefonts
++BOOT_FONTMAPS=/usr/lib/boot/consoletrans
+ KEYFILE=/tmp/keyfile
+ KEYNO=1          # start with 1
+ ENABLE_KEYFILE=  # enabled after process_keys is completed
+@@ -325,6 +328,7 @@
+ DMCRYPT_DEVNAME=	# this will list the dmcrypt devices used by the system
+ DOFSCK=				# if not blank, fsck filesystem before mounting it
+ MODULE_SFS_LOADED=  # set once kernel modules is loaded
++EXTRA_SFS_MOUNTS=	# space-separated list of mountpoints for extrasfs1, extrasfs2, ... (see process_extrasfs)
+ 
+ ### utilities - decz
+ # decz - decrements counter, and return true when it is zero
+@@ -720,7 +724,7 @@
+ 			echo -e "\n${bold}Please choose savefile to use:${unbold}"
+ 			
+ 			# this complicated-looking code gets the device labels and prints the choices
+-			{ busybox blkid | sed '/LABEL/ !d; s/ .*LABEL="//; s/".*$//'
++			{ blkid | sed '/LABEL/ !d; s/ .*LABEL="//; s/".*$//'
+ 			  echo ===savefile===; echo -e $result
+ 			} | awk -F: ' { 
+ 				if ($0 ~ /===savefile===/) count=1
+@@ -765,7 +769,7 @@
+ 		sleep $MIN_MODULES_DELAY # wait for these modules to get ready
+ 		
+ 		# disable loading of hid modules - either compiled in, or use loadmodules parameter
+-		# find /lib/modules -name "hid-*" | sed 's_.*/__; s/.ko//' | xargs -n 1 modprobe & 
++		find /usr/lib/modules -name "hid-*" | sed 's_.*/__; s/.ko//' | xargs -n 1 modprobe & 
+ 	fi
+ 	
+ 	# load extra modules if requested - if modules need time to get ready, use "waitdev"
+@@ -884,10 +888,168 @@
+ 			;;
+ 	esac
+ 	BASE_SFS_BIND=$BIND_MOUNT
+-	
++
+ 	[ -z "$BASE_SFS_MOUNT" -a "$1" != "none" ] && echo "Cannot load base sfs."
+ }
+ 
++### cmdline processing - extrasfs{n} - mount helper
++# Deliberately kept separate from mount_local_basesfs (not shared/refactored)
++# so this new code can't affect the already-working basesfs path.
++# $1-text to print, $2-device, $3-path, $4-crypt(optional), $5-mountpoint to use
++mount_local_extrasfs() {
++	local devmount=$5-dev
++	echo "$1$2 $4 on $3"
++	if [ "$2" = "$BASE_SFS_DEVICE" ]; then
++		# same device basesfs is already on (the common case - extrasfs
++		# modules usually live alongside basesfs) - reuse its mount
++		# instead of mounting the same block device again.
++		devmount=$BASE_SFS_DEV_MOUNT
++	else
++		mkdir -p $devmount $BASELINE_MOUNT/$devmount
++		mount_device $4 $2 $devmount
++	fi
++	! mount_loop $devmount/$3 $5 -o ro && THIS_EXTRA_MOUNT=
++}
++
++### cmdline processing - extrasfs{n} where n=1,2,3... (mirrors process_mergeinitrd's
++# numbered-suffix loop, and reuses basesfs's "type:params" syntax so
++# extrasfs1=device:sda2:path matches how basesfs= is already written on this
++# system's cmdline). Each is mounted the same way basesfs is - loop-mount +
++# aufs branch - NOT via the kernel-modules.sfs bind-mount-into-/lib trick,
++# so a squashed Debian tree's own /lib (a symlink to usr/lib, same as
++# basesfs and, since the fix alongside this one, the initrd's own /lib too)
++# merges into the aufs stack without any type mismatch.
++process_single_extrasfs() {
++	local extrasfsval=$1 n=$2 mnt=$AUFS_ROOT/extrasfs$2 extradev extra2ram=
++	THIS_EXTRA_MOUNT=$mnt
++	# $BASELINE_MOUNT/$mnt is the placeholder that lets the post-union
++	# "mount -o move $p $NEW_ROOT/$p" (main, near the end) find a target -
++	# every other branch (basesfs, savefile, tmpfs, kernel-modules, multi)
++	# gets one pre-created at baseline setup time; extrasfs is dynamic
++	# (n=1,2,3...) so it has to make its own here instead.
++	mkdir -p $mnt $BASELINE_MOUNT/$mnt
++	OIFS="$IFS"; IFS=":"; set -- $extrasfsval; IFS="$OIFS"
++
++	# ram/expand/direct prefix - same convention basesfs already uses
++	# (this system's real boot entries write e.g.
++	# "extrasfs=ram:device:sda2:/01100110/kernel-modules-cb.sfs", so this
++	# isn't optional - without it, "ram" itself would fall through to the
++	# "unknown type" case below and the whole thing would be silently
++	# ignored).
++	case $1 in
++		ram)    extra2ram=yes; shift ;;
++		expand) extra2ram=expand; shift ;;
++		direct) shift ;; # ignored, this is the default anyway
++	esac
++
++	case $1 in
++		initrd)
++			if [ "$2" ]; then
++				! mount_loop $2 $mnt -o ro && THIS_EXTRA_MOUNT=
++			else
++				echo "extrasfs$n: initrd type needs a path, ignored."
++				THIS_EXTRA_MOUNT=
++			fi
++			;;
++		device)
++			# device:dev:path[:crypt]
++			mount_local_extrasfs "" /dev/$2 "$3" "$4" $mnt
++			;;
++		label|uuid)
++			# label:label:path[:crypt] / uuid:uuid:path[:crypt]
++			mount_local_extrasfs "$1 $2 -> " $(blkid | grep -im 1 $1=\"$2\\b.\*\" | sed 's/:.*//') "$3" "$4" $mnt
++			;;
++		local|usb)
++			# local:path[:crypt] or usb:path[:crypt]
++			case $1 in
++				local) find_local_device extradev "$2" ;;
++				usb) find_local_device extradev "$2" usb ;;
++			esac
++			if [ "$extradev" ]; then
++				mount_local_extrasfs "" $extradev "$2" "$3" $mnt
++			else
++				echo "extrasfs$n: cannot find $2 from anywhere."
++				THIS_EXTRA_MOUNT=
++			fi
++			;;
++		none|"")
++			THIS_EXTRA_MOUNT=
++			;;
++		*)
++			echo "extrasfs$n: unknown type $1, ignored."
++			THIS_EXTRA_MOUNT=
++			;;
++	esac
++
++	# copy to RAM if requested and the mount above actually succeeded -
++	# same idea as process_base2ram for basesfs: copy the mounted sfs's
++	# raw bytes into the initrd's own (tmpfs) root, then remount from
++	# that copy instead, so the original device no longer needs to stay
++	# available/mounted.
++	[ "$THIS_EXTRA_MOUNT" ] && [ "$extra2ram" ] && copy_extrasfs_to_ram $mnt "$extra2ram" $n
++
++	[ "$THIS_EXTRA_MOUNT" ] && check_kmod_version $mnt extrasfs$n
++	if [ "$THIS_EXTRA_MOUNT" ]; then
++		EXTRA_SFS_MOUNTS="$EXTRA_SFS_MOUNTS $THIS_EXTRA_MOUNT"
++	else
++		echo "extrasfs$n: failed to load, skipped."
++		rmdir $mnt 2>/dev/null
++	fi
++}
++
++# $1-mountpoint (already mounted from its original device), $2-yes|expand, $3-n
++# Sets/clears the global THIS_EXTRA_MOUNT, same convention as
++# mount_local_extrasfs.
++copy_extrasfs_to_ram() {
++	local mnt=$1 mode=$2 n=$3 mntdev size avail ramfile
++
++	case $mode in
++		yes)
++			echo "Copying extrasfs$n to RAM ..."
++			mntdev=$(awk -v MNT=$mnt '$2 == MNT {print $1; exit}' /proc/mounts)
++			ramfile=/extrasfs$n.sfs
++			[ "$mntdev" ] && dd if=$mntdev of=$ramfile bs=1M 2>/dev/null
++			;;
++		expand)
++			size=$(du -sm $mnt); size=${size%%/*}
++			size=$(( ( $size * 110 ) / 100 )) # 10% larger, ext2 overhead
++			avail=$(df -m $BASELINE_MOUNT | awk 'NR==2 {print $2}')
++			if [ $avail -gt $size ]; then
++				echo "Expanding extrasfs$n ($size MB) to RAM ..."
++				ramfile=/extrasfs$n.ext2
++				dd if=/dev/zero of=$ramfile bs=1M count=0 seek=$size 1>&2
++				mke2fs -m 0 -F $ramfile 1>&2
++				mkdir -p /tmp/newextra$n
++				mount -o loop $ramfile /tmp/newextra$n
++				cp -a $mnt/* /tmp/newextra$n
++				umount -d /tmp/newextra$n; rmdir /tmp/newextra$n
++			else
++				echo "extrasfs$n: not expanding to RAM, need $size MB but only $avail MB available."
++				return
++			fi
++			;;
++	esac
++
++	if [ "$ramfile" ] && [ -e "$ramfile" ]; then
++		umount -d $mnt
++		! mount_loop $ramfile $mnt -o ro && THIS_EXTRA_MOUNT=
++	else
++		echo "extrasfs$n: copy to RAM failed, keeping the original mount."
++	fi
++}
++
++process_extrasfs() {
++	local n=1
++	# bare "extrasfs=" (what every grub entry on this system writes) is
++	# loaded first as extrasfs0, so extrasfs1.. still stack above it.
++	# 2026-09-28: previously ignored entirely.
++	[ "$extrasfs" ] && process_single_extrasfs "$extrasfs" 0
++	while eval test "\$extrasfs$n"; do
++		process_single_extrasfs "$(eval echo \$extrasfs$n)" $n
++		: $((n=n+1))
++	done
++}
++
+ ### cmdline processing - base2ram
+ process_base2ram() {
+ 	local mntdev size avail
+@@ -1447,19 +1609,161 @@
+ 	done
+ }
+ 
++### cmdline processing - wait for a device node to appear, for callers that
++# run before process_waitdev ever gets a chance to. mount_named_kernel_modules
++# runs right after "modprobe squashfs", well before process_waitdev is called
++# (main, near waitdev-and-wait-for-usb-disk) - so waitdev=N on the cmdline is
++# otherwise silently ignored for kernelmodules=device/label/uuid:... on slow
++# (typically USB) disks. Reuses the same waitdev=/DEFAULT_DEVICE_DELAY
++# convention as process_waitdev, but polls instead of a single fixed sleep so
++# a fast device doesn't pay the full delay. $1 - device path to poll for.
++wait_for_device() {
++	local dev=$1 budget=${waitdev%%:*}
++	budget=${budget:-$DEFAULT_DEVICE_DELAY}
++	while [ ! -e "$dev" ] && [ "$budget" -gt 0 ] 2>/dev/null; do
++		sleep 1
++		budget=$((budget - 1))
++	done
++}
++
++# same idea as wait_for_device, but for label:/uuid: where the device name
++# isn't known up front - retries the blkid lookup itself instead of testing
++# a fixed path. $1 - "label" or "uuid", $2 - the value to look for. Echoes
++# the resolved /dev/X path, or nothing if it never showed up.
++wait_for_blkid() {
++	local type=$1 val=$2 budget=${waitdev%%:*} found
++	budget=${budget:-$DEFAULT_DEVICE_DELAY}
++	while :; do
++		found=$(blkid | grep -im 1 $type=\"$val\\b.\*\" | sed 's/:.*//')
++		[ "$found" ] && break
++		[ "$budget" -gt 0 ] 2>/dev/null || break
++		sleep 1
++		budget=$((budget - 1))
++	done
++	echo "$found"
++}
++
++### cmdline processing - kernelmodules= - load a specific kernel-modules-*.sfs
++# directly instead of requiring it pre-merged into the initrd at
++# /kernel-modules.sfs. Same type:params + ram/expand/direct convention as
++# basesfs/extrasfs (deliberately no hyphen in the cmdline name itself -
++# see basesfs/savefile/extrasfs/newinit - a hyphenated kernel cmdline
++# key=value becomes an environment variable ash has no syntax to reference).
++# Runs from mount_kernel_modules(), early in boot (before basesfs/network),
++# so unlike extrasfs it can't reuse an already-mounted device - mounts its
++# own, independently. Waits for the device itself (see wait_for_device above)
++# since it runs too early for process_waitdev's wait to have happened yet.
++# Sets the global KMOD_SFS_MOUNT_OK.
++mount_named_kernel_modules() {
++	local val=$1 mnt=$2 extra2ram= extradev devmount=$AUFS_ROOT/kmod-dev kmod_budget
++	KMOD_SFS_MOUNT_OK=yes
++	OIFS="$IFS"; IFS=":"; set -- $val; IFS="$OIFS"
++	case $1 in
++		ram)    extra2ram=yes; shift ;;
++		expand) extra2ram=expand; shift ;;
++		direct) shift ;; # ignored, this is the default anyway
++	esac
++	case $1 in
++		initrd)
++			if [ "$2" ]; then
++				! mount_loop $2 $mnt -o ro && KMOD_SFS_MOUNT_OK=
++			else
++				echo "kernelmodules: initrd type needs a path, ignored."
++				KMOD_SFS_MOUNT_OK=
++			fi
++			;;
++		device)
++			wait_for_device /dev/$2
++			mkdir -p $devmount
++			mount_device "$4" /dev/$2 $devmount
++			! mount_loop $devmount/$3 $mnt -o ro && KMOD_SFS_MOUNT_OK=
++			;;
++		label|uuid)
++			mkdir -p $devmount
++			mount_device "$4" $(wait_for_blkid $1 $2) $devmount
++			! mount_loop $devmount/$3 $mnt -o ro && KMOD_SFS_MOUNT_OK=
++			;;
++		local|usb)
++			kmod_budget=${waitdev%%:*}; kmod_budget=${kmod_budget:-$DEFAULT_DEVICE_DELAY}
++			while :; do
++				case $1 in
++					local) find_local_device extradev "$2" ;;
++					usb) find_local_device extradev "$2" usb ;;
++				esac
++				[ "$extradev" ] && break
++				[ "$kmod_budget" -gt 0 ] 2>/dev/null || break
++				sleep 1
++				kmod_budget=$((kmod_budget - 1))
++			done
++			if [ "$extradev" ]; then
++				mkdir -p $devmount
++				mount_device "$3" $extradev $devmount
++				! mount_loop $devmount/$2 $mnt -o ro && KMOD_SFS_MOUNT_OK=
++			else
++				echo "kernelmodules: cannot find $2 from anywhere."
++				KMOD_SFS_MOUNT_OK=
++			fi
++			;;
++		*)
++			echo "kernelmodules: unknown type $1, ignored."
++			KMOD_SFS_MOUNT_OK=
++			;;
++	esac
++	if [ "$KMOD_SFS_MOUNT_OK" ] && [ "$extra2ram" ]; then
++		THIS_EXTRA_MOUNT=$mnt
++		copy_extrasfs_to_ram $mnt "$extra2ram" kmod
++		[ -z "$THIS_EXTRA_MOUNT" ] && KMOD_SFS_MOUNT_OK=
++	fi
++}
++
++### modprobe only looks in /lib/modules/$(uname -r) - a modules sfs built for
++# another kernel mounts fine but contributes nothing. Say so loudly.
++# $1-mountpoint, $2-name for the message
++check_kmod_version() {
++	local kver=$(uname -r) d
++	for d in $1/usr/lib/modules $1/lib/modules; do
++		[ -d $d ] || continue
++		[ -d $d/$kver ] && return 0
++		echo "*** $2: has modules for $(ls $d | tr '\n' ' ')but running kernel is $kver - these modules will NOT be used ***"
++		sleep 3
++		return 1
++	done
++}
++
+ ###
+ mount_kernel_modules() {
+-	if [ -e /$MODULE_SFS ]; then
++	if [ "$kernelmodules" ]; then
++		mount_named_kernel_modules "$kernelmodules" $MODULE_SFS_MOUNT
++		if [ "$KMOD_SFS_MOUNT_OK" ]; then
++			MODULE_SFS_LOADED=yes
++		else
++			echo "kernelmodules=$kernelmodules: failed to load, using blank."
++			mount -o ro,loop $BLANK_SFS $MODULE_SFS_MOUNT
++			return
++		fi
++	elif [ -e /$MODULE_SFS ]; then
+ 		MODULE_SFS_LOADED=yes
+ 		mount -o ro,loop /$MODULE_SFS $MODULE_SFS_MOUNT
+-		MODULE_DIRS=$(ls $MODULE_SFS_MOUNT/lib)
+-		for DIR in $MODULE_DIRS; do
+-			mkdir -p /lib/$DIR
+-			mount -o bind $MODULE_SFS_MOUNT/lib/$DIR /lib/$DIR
+-		done
+ 	else
+-		mount -o ro,loop $BLANK_SFS $MODULE_SFS_MOUNT	
++		mount -o ro,loop $BLANK_SFS $MODULE_SFS_MOUNT
++		return
+ 	fi
++	# usrmerge sfs's (e.g. a trixie kernel-modules sfs with just usr/lib/modules
++	# and no top-level lib at all) don't have $MODULE_SFS_MOUNT/lib - fall back
++	# to usr/lib so kernelmodules= can consume those too, not just the legacy
++	# kernel-modules.sfs layout that ships its own top-level lib/. usr/lib on
++	# a real usrmerge tree also holds loose files (e.g. libau.so*), not just
++	# subdirs like the legacy lib/ was purpose-built for - skip anything that
++	# isn't a directory, or the bind mount fails with "Not a directory".
++	MODULE_LIB_DIR=$MODULE_SFS_MOUNT/lib
++	[ -d "$MODULE_LIB_DIR" ] || MODULE_LIB_DIR=$MODULE_SFS_MOUNT/usr/lib
++	check_kmod_version $MODULE_SFS_MOUNT kernelmodules
++	MODULE_DIRS=$(ls $MODULE_LIB_DIR)
++	for DIR in $MODULE_DIRS; do
++		[ -d "$MODULE_LIB_DIR/$DIR" ] || continue
++		mkdir -p /usr/lib/$DIR
++		mount -o bind $MODULE_LIB_DIR/$DIR /usr/lib/$DIR
++	done
+ }
+ 
+ 
+@@ -1483,6 +1787,17 @@
+ grep -q ntfsnoperm /proc/cmdline && ntfsnoperm=1
+ grep -q usentfs3 /proc/cmdline && usentfs3=1
+ 
++# newinit=/path - switch_root directly to this init inside the new root
++# (e.g. newinit=/sbin/init to hand off to systemd as PID 1)
++NEWINIT=
++for p in $(cat /proc/cmdline); do
++	case $p in
++		newinit=*) NEWINIT=${p#newinit=} ;;
++		# hyphenated key can't be read as an env var from ash - alias it
++		kernel-modules=*) [ "$kernelmodules" ] || kernelmodules=${p#kernel-modules=} ;;
++	esac
++done
++
+ # set-up baseline for new root from a copy of ourself
+ mkdir -p $BASELINE_MOUNT $TMPFS_MOUNT $NEW_ROOT $BASE_SFS_MOUNT $SAVEFILE_MOUNT $MODULE_SFS_MOUNT $MULTI_MOUNT
+ mount -t tmpfs tmpfs $BASELINE_MOUNT -o mode=755
+@@ -1531,9 +1846,14 @@
+ 
+ # load base.sfs (from initrd, local, or cifs - thus requires network)
+ # BASE_SFS_MOUNT is cleared if base_sfs cannot be loaded
+-process_basesfs 
++process_basesfs
+ process_base2ram
+ 
++# load extrasfs1, extrasfs2, ... (supplementary sfs modules stacked above
++# basesfs) - after basesfs, since extrasfs1=device:... can reuse basesfs's
++# already-mounted device; before the branch list is assembled below.
++process_extrasfs
++
+ # load savefile (from tmpfs, nbd, cifs, etc)
+ # TMPFS_MOUNT and SAVEFILE_MOUNT will be cleared if they are not used
+ process_search
+@@ -1545,6 +1865,13 @@
+ # stackable filesystem branches for the new root
+ BRANCHES=$MODULE_SFS_MOUNT=rr:$BASELINE_MOUNT=rr
+ [ "$BASE_SFS_MOUNT" ] && BRANCHES=$BASE_SFS_MOUNT=rr:$BRANCHES
++# extrasfs sits above basesfs but below savefile/tmpfs, matching where
++# load_sfs.sh inserts a runtime-loaded sfs into the already-running aufs
++# stack (INSERT_POINT=1, "below tmpfs and pup_save"). Higher-numbered
++# extrasfsN takes priority over lower-numbered ones.
++for p in $EXTRA_SFS_MOUNTS; do
++	BRANCHES=$p=rr:$BRANCHES
++done
+ [ "$MULTI_MOUNT"    ] && BRANCHES=$MULTI_MOUNT=ro+wh:$BRANCHES
+ [ "$SAVEFILE_MOUNT" ] &&
+ if [ "$TMPFS_MOUNT" ]; then BRANCHES=$SAVEFILE_MOUNT=ro+wh:$BRANCHES
+@@ -1582,6 +1909,9 @@
+ mount -o move $BASELINE_MOUNT $NEW_ROOT/$BASELINE_MOUNT
+ mount -o move $MODULE_SFS_MOUNT $NEW_ROOT/$MODULE_SFS_MOUNT
+ [ "$BASE_SFS_MOUNT" ] && mount -o move $BASE_SFS_MOUNT $NEW_ROOT/$BASE_SFS_MOUNT
++for p in $EXTRA_SFS_MOUNTS; do
++	mount -o move $p $NEW_ROOT/$p
++done
+ [ "$MULTI_MOUNT"    ] && mount -o move $MULTI_MOUNT $NEW_ROOT/$MULTI_MOUNT
+ [ "$SAVEFILE_MOUNT" ] && mount -o move $SAVEFILE_MOUNT $NEW_ROOT/$SAVEFILE_MOUNT
+ [ "$TMPFS_MOUNT"    ] && mount -o move $TMPFS_MOUNT $NEW_ROOT/$TMPFS_MOUNT
+@@ -1590,7 +1920,7 @@
+ 
+ # remove our modules bind mounts - don't need them anymore
+ for DIR in $MODULE_DIRS; do 
+-	umount /lib/$DIR
++	umount /usr/lib/$DIR
+ done
+ 
+ # proc has to be last - /proc/self/exe no longer works after this
+@@ -1603,4 +1933,13 @@
+ 
+ # jump new root and execute the real init (busybox init)
+ echo ==== end of initrd ==== 1>&2
+-exec /sbin/switch_root $NEW_ROOT $BASELINE_MOUNT/sbin/init
++if [ "$NEWINIT" ]; then
++	if [ -e "$NEW_ROOT/$NEWINIT" ]; then
++		echo "Handing off directly to $NEWINIT" 1>&2
++		exec /sbin/switch_root $NEW_ROOT "$NEWINIT"
++	else
++		echo "newinit=$NEWINIT not found in new root, falling back to /sbin/init" 1>&2
++	fi
++fi
++# no init of our own in this initrd: hand over to the new root's /sbin/init
++exec /sbin/switch_root $NEW_ROOT /sbin/init

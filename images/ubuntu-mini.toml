@@ -1,0 +1,16 @@
+# Ubuntu (the base of Mint, Zorin and Pop!_OS) from its official image.
+[image]
+name = "ubuntu-mini"
+distro = "ubuntu"
+suite = "noble"
+mirror = "http://archive.ubuntu.com/ubuntu"
+components = ["main", "universe"]
+output = "aufs"
+compress = "zstd"
+
+[layer.core]
+seed = "oci:ubuntu:24.04"
+
+[layer.tools]
+parent = "core"
+packages = ["htop", "rsync"]
