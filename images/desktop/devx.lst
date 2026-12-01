@@ -1,0 +1,9 @@
+build-essential
+pkg-config
+autoconf
+automake
+libtool
+meson
+ninja-build
+cmake
+gdb

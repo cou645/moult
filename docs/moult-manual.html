@@ -80,9 +80,10 @@ default that is <code>/var/cache/moult</code>. To put it on a bigger drive, set
 NTFS drives cannot hold file owners and permissions, and builds will fail there.</p>
 
 <h2>4. Your first image, step by step</h2>
-<p>The package comes with four small example images in the <code>images</code> folder:
-<code>trixie-mini</code> (Debian 13), <code>ubuntu-mini</code> (Ubuntu 24.04),
-<code>arch-mini</code> and <code>fedora-mini</code>. Here is the Debian one:</p>
+<p>The package comes with a full desktop image, <code>desktop</code> (section 4a), and four small
+example images in the <code>images</code> folder: <code>trixie-mini</code> (Debian 13),
+<code>ubuntu-mini</code> (Ubuntu 24.04), <code>arch-mini</code> and <code>fedora-mini</code>. Here is
+the small Debian one:</p>
 <pre>[image]
 name = "trixie-mini"
 distro = "debian"
@@ -146,6 +147,29 @@ change vanishes when you type <code>exit</code>. To run one command instead:
 <pre>./moult.py flatten trixie-mini --top net      # one file: the whole chain core → net
 ./moult.py assemble trixie-mini --top net     # the separate layer files, numbered in order</pre>
 
+<h2>4a. The desktop image</h2>
+<p><code>images/desktop.toml</code> builds a light Debian 13 desktop you can boot and use:</p>
+<table border="1" cellspacing="0" width="100%">
+<tr><th width="18%">Layer</th><th>What it adds</th></tr>
+<tr><td><code>core</code></td><td>Boots to a console: systemd, users, apt, shell tools, Python, git.</td></tr>
+<tr><td><code>hw</code></td><td>Firmware for Wi-Fi, Bluetooth, graphics and sound chips; CPU microcode; video acceleration.</td></tr>
+<tr><td><code>net</code></td><td>NetworkManager with its tray icon, Wi-Fi, Bluetooth, firewall.</td></tr>
+<tr><td><code>desktop</code></td><td>X11, the LightDM login screen, Openbox with a panel, terminal, file manager, editor, on-screen keyboard. Creates the user <code>moult</code>.</td></tr>
+<tr><td><code>media</code></td><td>PulseAudio, volume control, the mpv video player, codecs.</td></tr>
+<tr><td><code>apps</code></td><td>Firefox, an archive manager, an image viewer, a calculator.</td></tr>
+<tr><td><code>devx</code></td><td>Optional, on <code>core</code>: compilers and build tools, the build layer for section 7.</td></tr>
+</table>
+<p>Each layer's packages are in a plain list, <code>images/desktop/LAYER.lst</code>, one package per line.
+To change the desktop, edit a list, then lock and build again; only the layers whose list changed (and
+the ones above them) are rebuilt:</p>
+<pre>nano images/desktop/apps.lst                   # e.g. add libreoffice, gimp, vlc
+./moult.py lock desktop apps                   # pin versions for that layer only
+./moult.py build desktop
+./moult.py flatten desktop --top apps          # one base.sfs of the whole desktop</pre>
+<p class="note">The login is user <b>moult</b>, password <b>moult</b>. Change it with <code>passwd</code>
+after the first login, or change the <code>run</code> lines of the desktop layer before you build an
+image for other people.</p>
+
 <h2>5. Writing an image file</h2>
 <p>An image file is <a href="https://toml.io">TOML</a>: an <code>[image]</code> section, then one
 <code>[layer.NAME]</code> section per layer. Layer names are your choice (letters, digits,
@@ -176,6 +200,7 @@ programs, run commands, tests.</p>
 <tr><td><code>seed</code></td><td>Where a bottom layer starts. See section 6.</td></tr>
 <tr><td><code>parent</code></td><td>The layer this one sits on.</td></tr>
 <tr><td><code>packages</code></td><td>Distro packages to install, by name.</td></tr>
+<tr><td><code>packages_file</code></td><td>A plain list of packages, relative to the image file: one package per line, <code>#</code> starts a comment, only the first word of a line counts (so a "name version" list works too). Added to <code>packages</code>. Editing the list rebuilds the layer.</td></tr>
 <tr><td><code>files</code></td><td>Your own files, as <code>{ "where/in/image" = "where/on/your/disk" }</code>. Disk paths are relative to the image file. Copying a folder to <code>"/"</code> lays its contents over the root, which is the easy way to add a package repository and its key before <code>packages</code> runs. Editing a copied file rebuilds the layer.</td></tr>
 <tr><td><code>run</code></td><td>Shell commands run as root inside the layer, after packages: create users, enable services, install with pip. A string or a list of strings.</td></tr>
 <tr><td><code>test</code></td><td>Commands run on the finished layer. If one fails, the layer fails. Anything they write is thrown away.</td></tr>

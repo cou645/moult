@@ -1,0 +1,72 @@
+# A light Debian 13 (trixie) desktop: Openbox + panel, login screen, network,
+# Bluetooth, sound, Firefox. Built by moult as layers:
+#
+#   core → hw → net → desktop → media → apps      (boot this chain)
+#   core → devx                                   (optional: compilers, for building programs)
+#
+# Each layer's packages are in images/desktop/<layer>.lst — one package per
+# line, # for comments. Add or remove lines, run `moult.py lock desktop`, then
+# `moult.py build desktop`: only the layers whose list changed are rebuilt.
+#
+# Login: user "moult", password "moult" (change it with `passwd` after the
+# first login, or edit the run lines of the desktop layer before building).
+
+[image]
+name = "desktop"
+distro = "debian"
+suite = "trixie"
+mirror = "http://deb.debian.org/debian"
+components = ["main", "contrib", "non-free", "non-free-firmware"]
+output = "aufs"
+compress = "zstd"
+hostname = "moult"
+
+[layer.core]
+comment = "boots to a console: init, devices, users, apt, shell basics"
+seed = "debootstrap:minbase"
+packages = [
+  "systemd-sysv", "udev", "dbus", "kmod", "init", "login", "passwd", "sudo", "cron", "logrotate",
+  "iproute2", "iputils-ping", "netbase", "ca-certificates", "openssl", "locales", "tzdata",
+  "less", "nano", "vim-tiny", "procps", "psmisc", "file", "jq", "rsync", "curl",
+  "e2fsprogs", "fdisk", "squashfs-tools", "cpio", "xz-utils", "zstd", "pciutils", "usbutils",
+  "dmidecode", "python3", "python3-venv", "python3-pip", "sqlite3", "git", "whiptail",
+]
+split = true
+
+[layer.hw]
+comment = "firmware, CPU microcode, GPU video acceleration, sound card config"
+parent = "core"
+packages_file = "desktop/hw.lst"
+
+[layer.net]
+comment = "networking, Wi-Fi, Bluetooth, firewall"
+parent = "hw"
+packages_file = "desktop/net.lst"
+
+[layer.desktop]
+comment = "X11, login screen, Openbox with a panel, terminal, files, editor"
+parent = "net"
+packages_file = "desktop/desktop.lst"
+files = { "/" = "desktop/files" }
+run = [
+  "id moult >/dev/null 2>&1 || useradd -m -s /bin/bash -c moult moult",
+  "for g in sudo audio video input render netdev plugdev bluetooth; do if getent group $g >/dev/null; then usermod -aG $g moult; fi; done",
+  "echo moult:moult | chpasswd",
+]
+test = ["test -x /usr/sbin/lightdm", "test -x /usr/bin/openbox", "id moult"]
+
+[layer.media]
+comment = "sound server, volume control, video player, codecs"
+parent = "desktop"
+packages_file = "desktop/media.lst"
+
+[layer.apps]
+comment = "web browser and everyday tools"
+parent = "media"
+packages_file = "desktop/apps.lst"
+test = ["test -x /usr/bin/firefox-esr"]
+
+[layer.devx]
+comment = "compilers and build tools (optional; the build layer for [[layer.X.build]])"
+parent = "core"
+packages_file = "desktop/devx.lst"

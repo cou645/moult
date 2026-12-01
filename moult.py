@@ -492,6 +492,21 @@ def tree_fingerprint(p: Path) -> str:
     return h.hexdigest()
 
 
+def layer_packages(im: Image, n: str) -> list[str]:
+    """`packages` plus the names in `packages_file` (relative to the image file):
+    one package per line, first word only (so a "name<tab>version" list works
+    too), # starts a comment."""
+    L = im.layers[n]
+    pk = list(L.get("packages", []))
+    f = L.get("packages_file")
+    if f:
+        for line in (im.path.parent / f).read_text().splitlines():
+            w = line.split("#", 1)[0].split()
+            if w and w[0] not in pk:
+                pk.append(w[0])
+    return pk
+
+
 def layer_hash(im: Image, n: str, memo: dict) -> str:
     if n in memo:
         return memo[n]
@@ -516,6 +531,10 @@ def layer_hash(im: Image, n: str, memo: dict) -> str:
     }
     if builds:                     # only present on build layers: other hashes unchanged
         key["builds"] = builds
+    if "seed" in L and im.img.get("hostname"):   # written into the seed; only when set,
+        key["hostname"] = im.img["hostname"]      # so images without it keep their hashes
+    if L.get("packages_file"):     # the list's contents, not just its name
+        key["packages_list"] = layer_packages(im, n)
     memo[n] = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     return memo[n]
 
@@ -741,7 +760,7 @@ def build_layer(im: Image, n: str, memo: dict, jobs_squash: int, force: bool = F
             work.mkdir()
         steps = []
         cfg = layer_cfg(im, n)
-        pk = L.get("packages", [])
+        pk = layer_packages(im, n)
         if pk:
             locked = im.lock.get(n, {}).get("pkgs")
             want = [im.distro.pin(p, v) for p, v in sorted(locked.items())] if locked else pk
@@ -1034,7 +1053,7 @@ def cmd_lock(im: Image, args) -> None:
     # refresh repo metadata once (with every layer's repo files), so the
     # parallel solves below only read it
     all_files = [a for a in im.order() if im.layers[a].get("files")]
-    first = next((n for n in im.order() if im.layers[n].get("packages") and "seed" not in im.layers[n]), None)
+    first = next((n for n in im.order() if layer_packages(im, n) and "seed" not in im.layers[n]), None)
     if first:
         # every foreign architecture of the image, or the parallel solves of a
         # multilib layer each find i386 missing and race to update the lists
@@ -1050,14 +1069,14 @@ def cmd_lock(im: Image, args) -> None:
     jobs = {}
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
         for n in im.order():
-            if "seed" in im.layers[n] or not im.layers[n].get("packages"):
+            if "seed" in im.layers[n] or not layer_packages(im, n):
                 continue
             if only and n not in only:
                 continue
             ch = im.chain(n)
             seed = ch[0]
-            below = [p for a in ch[1:-1] for p in im.layers[a].get("packages", [])]
-            own = im.layers[n].get("packages", [])
+            below = [p for a in ch[1:-1] for p in layer_packages(im, a)]
+            own = layer_packages(im, n)
             cfg = layer_cfg(im, n)
             jobs[n] = (ex.submit(solve, seed, below, cfg, ch[1:-1]), ex.submit(solve, seed, below + own, cfg, ch[1:]))
     lock = {k: v for k, v in im.lock.items() if k in im.layers} if only else {}
@@ -1139,7 +1158,7 @@ def cmd_plan(im: Image, args) -> None:
         h = layer_hash(im, n, memo)
         st = "cached" if (ldir(h) / "meta.json").exists() else "to build"
         L = im.layers[n]
-        what = L.get("seed") or f"{len(L.get('packages', []))} pkgs" + (f", {len(L['apps'])} apps" if L.get("apps") else "")
+        what = L.get("seed") or f"{len(layer_packages(im, n))} pkgs" + (f", {len(L['apps'])} apps" if L.get("apps") else "")
         print(f"  {'  ' * depth[n]}{n:<{max(1, 22 - 2 * depth[n])}} {h[:12]}  {st:<8}  {what}")
     waves: dict[int, list] = {}
     for n, dpt in depth.items():

@@ -1,0 +1,6 @@
+# Started by Openbox at login (moult desktop image)
+xsetroot -solid '#2e3440' &
+picom -b &
+tint2 &
+nm-applet &
+cbatticon &

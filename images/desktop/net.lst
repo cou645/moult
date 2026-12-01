@@ -1,0 +1,9 @@
+network-manager
+network-manager-gnome   # the tray icon (nm-applet)
+wpasupplicant
+iw
+nftables
+bluez
+blueman
+avahi-daemon            # find printers and other machines on the network
+openssh-client

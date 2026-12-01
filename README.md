@@ -20,6 +20,18 @@ instead of rebuilding everything. It replaces woof and remastering for the
 Chameleon trixie system. Its images boot with moult's own initrd
 (`initrd/`), whose boot script started as Fatdog64's and was modified.
 
+## A desktop, ready to build
+
+`images/desktop.toml` is a light Debian 13 desktop: Openbox with a panel,
+login screen, Wi-Fi, Bluetooth, sound and Firefox. Its packages are plain
+lists, one per line, in `images/desktop/*.lst`: edit them to make it yours.
+
+    ./moult.py lock desktop
+    ./moult.py build desktop
+    ./moult.py flatten desktop --top apps    # → base.sfs of the whole desktop
+
+Login: `moult` / `moult` (change it after the first login).
+
 ## Quick start (as root)
 
     ./moult.py plan  images/trixie-mini.toml     # what will be built

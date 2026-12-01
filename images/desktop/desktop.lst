@@ -1,0 +1,34 @@
+# X11
+xserver-xorg
+xinit
+xinput
+x11-xserver-utils
+x11-utils
+xdotool
+wmctrl
+xclip
+# login screen
+lightdm
+slick-greeter
+lxpolkit
+polkitd
+pkexec
+# window manager, panel, launcher, wallpaper, compositor
+openbox
+tint2                   # panel: menu, window list, tray, clock
+rofi
+feh
+picom
+cbatticon               # battery icon
+copyq                   # clipboard history
+# terminal, files, editor, on-screen keyboard
+lxterminal
+pcmanfm
+geany
+onboard
+# fonts and desktop plumbing
+fonts-noto-core
+fonts-noto-color-emoji
+desktop-file-utils
+xdg-utils
+at-spi2-core

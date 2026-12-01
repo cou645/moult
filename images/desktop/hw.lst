@@ -1,0 +1,22 @@
+# firmware: Wi-Fi, Bluetooth, graphics and sound chips of most PCs
+firmware-misc-nonfree
+firmware-intel-sound
+firmware-realtek
+firmware-mediatek
+firmware-iwlwifi
+firmware-amd-graphics
+firmware-atheros
+firmware-brcm80211
+intel-microcode
+amd64-microcode
+# video acceleration and Vulkan
+intel-media-va-driver-non-free
+mesa-va-drivers
+mesa-vulkan-drivers
+vainfo
+# sound card profiles and mixer
+alsa-ucm-conf
+alsa-utils
+# screen brightness, CPU power
+brightnessctl
+linux-cpupower
